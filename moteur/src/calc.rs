@@ -1,0 +1,589 @@
+//! The compute operations, in simple and exact form (phase 1).
+//!
+//! Key point: llama.cpp does not multiply quantized weights by exact
+//! activations. It first rounds the activations into an integer format matched to the
+//! weights, then does the product in integers. We reproduce those roundings here, otherwise the
+//! results do not match — and that is also what the fast kernels will do.
+
+use crate::kernels::{kernel, PACK, Q4K_BLOCK, SLOT};
+use crate::weights::f16;
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Per-operation timers, filled only if `profile_on` was called (`qk bench`).
+static PROFILE: Mutex<Option<BTreeMap<String, (f64, u64)>>> = Mutex::new(None);
+
+pub fn profile_on() {
+    *PROFILE.lock().unwrap() = Some(BTreeMap::new());
+}
+
+/// The timed operations: name, seconds, number of calls.
+pub fn profile() -> Vec<(String, f64, u64)> {
+    PROFILE.lock().unwrap().iter().flatten().map(|(k, v)| (k.clone(), v.0, v.1)).collect()
+}
+
+/// Runs `f`; if the timers are enabled, adds its duration under the name given by `key`.
+pub fn timed<T>(key: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
+    if PROFILE.lock().unwrap().is_none() {
+        return f();
+    }
+    let start = Instant::now();
+    let out = f();
+    let secs = start.elapsed().as_secs_f64();
+    if let Some(p) = PROFILE.lock().unwrap().as_mut() {
+        let e = p.entry(key()).or_default();
+        *e = (e.0 + secs, e.1 + 1);
+    }
+    out
+}
+
+/// If the timers are enabled, adds under the name `key` the time elapsed since `*since`,
+/// and resets `*since` to now: for timing the stages of a single function.
+pub fn lap(key: &str, since: &mut Instant) {
+    let now = Instant::now();
+    if let Some(p) = PROFILE.lock().unwrap().as_mut() {
+        let e = p.entry(key.to_string()).or_default();
+        *e = (e.0 + (now - *since).as_secs_f64(), e.1 + 1);
+    }
+    *since = now;
+}
+
+/// A weight matrix [inputs × outputs] of the dense layers, stored in packs of 16 rows
+/// (see `kernels.rs`). The extra rows of the last pack are zero.
+pub struct Mat {
+    cols: usize,
+    rows: usize,
+    /// Weights already received (`push`).
+    filled: usize,
+    /// True: the file holds Q4_0 (one nibble per weight), stored here as Q8_0. This is
+    /// exact: weight = scale × (nibble − 8), and the integer fits in 8 bits.
+    nibbles: bool,
+    w: Weights,
+}
+
+enum Weights {
+    /// 32-bit floats.
+    Float(Vec<f32>),
+    /// "bf16": the high 16 bits of a float, kept as they are; activations are
+    /// rounded to the same format before the product.
+    Bf16(Vec<u16>),
+    /// Q8_0: per block of 32 weights, a scale `d` (16-bit float) and 32 integers `q`.
+    Q8 { d: Vec<u16>, q: Vec<i8> },
+}
+
+/// A Q4_K matrix (the experts' format) read as is from the file: per block of 256
+/// weights, 144 bytes. Two 16-bit scales `d` and `dmin`; for each of the 8 sub-blocks of
+/// 32 weights, a 6-bit multiplier `sc` and a 6-bit offset `mn`, packed into 12 bytes; then
+/// each weight `q` on 4 bits. weight = d × sc × q − dmin × mn.
+pub struct Q4K<'a> {
+    pub cols: usize,
+    pub raw: &'a [u8],
+    /// True: the matrix is Q4_0 (MTP module), same size per block of 256 weights.
+    pub plain: bool,
+}
+
+/// Activations rounded to Q8_K (`quantize_row_q8_K`), ready for a Q4_K product: per
+/// block of 256, a scale and 256 integers; the largest value in the block becomes −127.
+pub struct Q8K {
+    d: Vec<f32>,
+    /// The integers, the 8 sub-blocks of each block in `SLOT` order.
+    q: Vec<i8>,
+    /// The sum of each sub-block of 32 integers, in natural order.
+    sums: Vec<i16>,
+}
+
+impl Q8K {
+    pub fn of(v: &[f32]) -> Q8K {
+        let nb = v.len() / 256;
+        let (mut d, mut q, mut sums) = (Vec::with_capacity(nb), vec![0i8; v.len()], Vec::with_capacity(nb * 8));
+        for (k, b) in v.chunks_exact(256).enumerate() {
+            let top = b.iter().fold(0f32, |m, &a| if a.abs() > m.abs() { a } else { m });
+            let iscale = if top != 0.0 { -127.0 / top } else { 0.0 };
+            for (j, sub) in b.chunks_exact(32).enumerate() {
+                let mut sum = 0i32;
+                for (o, &a) in q[k * 256 + SLOT[j] * 32..][..32].iter_mut().zip(sub) {
+                    let r = ((iscale * a).round_ties_even() as i32).min(127);
+                    *o = r as i8;
+                    sum += r;
+                }
+                sums.push(sum as i16);
+            }
+            d.push(if top != 0.0 { 1.0 / iscale } else { 0.0 });
+        }
+        Q8K { d, q, sums }
+    }
+}
+
+/// Bytes that `touch` covers in one step.
+const TOUCH_STEP: usize = 2 << 20;
+
+/// Reads one value per cache line (64 bytes) of part number `part` out of `parts` of `w`, across all
+/// threads, without using it: afterwards, these weights are in the memory close to the cores.
+fn skim<T: Sync>(w: &[T], part: usize, parts: usize, read: impl Fn(&T) -> u64 + Sync) {
+    let w = &w[w.len() * part / parts..w.len() * (part + 1) / parts];
+    let (every, threads) = ((64 / size_of::<T>()).max(1), cores());
+    par_map(threads, |t| {
+        let mine = &w[w.len() * t / threads..w.len() * (t + 1) / threads];
+        std::hint::black_box(mine.iter().step_by(every).fold(0u64, |sum, v| sum.wrapping_add(read(v))))
+    });
+}
+
+impl Q4K<'_> {
+    pub fn rows(&self) -> usize {
+        self.raw.len() / Q4K_BLOCK * 256 / self.cols
+    }
+
+    /// Outputs `from..to` of the product by already-rounded activations.
+    pub fn mul(&self, x: &Q8K, from: usize, to: usize) -> Vec<f32> {
+        let per_row = self.cols / 256 * Q4K_BLOCK;
+        let mut out = vec![0f32; to - from];
+        let raw = &self.raw[from * per_row..to * per_row];
+        if self.plain {
+            kernel().q40(raw, &x.q, &x.sums, &x.d, &mut out);
+        } else {
+            kernel().q4k(raw, &x.q, &x.sums, &x.d, &mut out);
+        }
+        out
+    }
+
+    /// `mul` for several activation vectors: the outputs of each, end to end.
+    pub fn mul_many(&self, xs: &[&Q8K], from: usize, to: usize) -> Vec<f32> {
+        let per_row = self.cols / 256 * Q4K_BLOCK;
+        if self.plain {
+            return xs.iter().flat_map(|x| self.mul(x, from, to)).collect();
+        }
+        let mut out = vec![0f32; (to - from) * xs.len()];
+        let all: Vec<(&[i8], &[i16], &[f32])> = xs.iter().map(|x| (&x.q[..], &x.sums[..], &x.d[..])).collect();
+        kernel().q4k_many(&self.raw[from * per_row..to * per_row], &all, &mut out);
+        out
+    }
+}
+
+/// 32-bit float → IEEE 16-bit, rounded to nearest (ties to even).
+fn to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = (b >> 16 & 0x8000) as u16;
+    let exp = (b >> 23 & 0xFF) as i32;
+    let man = b & 0x7F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 112; // 5-bit exponent
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    // (kept value, lost bits, half of the last kept bit)
+    let (kept, lost, half) = if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let shift = (14 - e) as u32;
+        let m = man | 0x80_0000;
+        (m >> shift, m & ((1 << shift) - 1), 1 << (shift - 1))
+    } else {
+        ((e as u32) << 10 | man >> 13, man & 0x1FFF, 0x1000)
+    };
+    let up = lost > half || (lost == half && kept & 1 == 1);
+    sign | (kept + up as u32) as u16
+}
+
+/// Rounds to what a 16-bit float can represent (llama.cpp's cache is 16-bit).
+pub fn round_f16(x: f32) -> f32 {
+    f16(to_f16(x))
+}
+
+/// 32-bit float → "bf16" (the high 16 bits) → 32 bits, like `ggml_compute_fp32_to_bf16`.
+fn round_bf16(x: f32) -> f32 {
+    let b = x.to_bits();
+    if b & 0x7FFF_FFFF > 0x7F80_0000 {
+        return x;
+    }
+    f32::from_bits((b.wrapping_add(0x7FFF + (b >> 16 & 1))) >> 16 << 16)
+}
+
+/// Activations ready for the product: in double precision, or in Q8_0 (a scale and 32
+/// integers per block, like `quantize_row_q8_0`).
+enum Act {
+    F(Vec<f64>),
+    /// `up`: the integers `q` shifted by 128, for the multi-vector kernel.
+    Q8 { d: Vec<f32>, q: Vec<i8>, up: Vec<u8> },
+}
+
+impl Mat {
+    /// An empty matrix of `bytes` bytes in the file, to be filled in chunks (`push`). The
+    /// space is allocated once and for all: loading a matrix never costs more than its size.
+    pub fn empty(kind: &str, cols: usize, bytes: usize) -> io::Result<Mat> {
+        let rows = match kind {
+            "Q8_0" => bytes / 34 * 32,
+            "Q4_0" => bytes / 18 * 32,
+            "BF16" => bytes / 2,
+            "F32" => bytes / 4,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("format {kind}: dense matrix not written yet"))),
+        } / cols;
+        let padded = rows.next_multiple_of(PACK);
+        let w = match kind {
+            "Q8_0" | "Q4_0" => Weights::Q8 { d: vec![0; padded * cols / 32], q: vec![0; padded * cols] },
+            "BF16" => Weights::Bf16(vec![0; padded * cols]),
+            _ => Weights::Float(vec![0.0; padded * cols]),
+        };
+        Ok(Mat { cols, rows, filled: 0, nibbles: kind == "Q4_0", w })
+    }
+
+    /// Adds a chunk of weights read from the file (a whole number of blocks), storing it
+    /// in packs of 16 rows.
+    pub fn push(&mut self, piece: &[u8]) {
+        let cols = self.cols;
+        // position of the weight (row, column) in the float layouts
+        let place = |at: usize| (at / cols / PACK * cols + at % cols) * PACK + at / cols % PACK;
+        match &mut self.w {
+            Weights::Float(w) => {
+                for (i, b) in piece.chunks_exact(4).enumerate() {
+                    w[place(self.filled + i)] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                self.filled += piece.len() / 4;
+            }
+            Weights::Bf16(w) => {
+                for (i, b) in piece.chunks_exact(2).enumerate() {
+                    w[place(self.filled + i)] = u16::from_le_bytes([b[0], b[1]]);
+                }
+                self.filled += piece.len() / 2;
+            }
+            Weights::Q8 { d, q } => {
+                let nb = cols / 32;
+                let per = if self.nibbles { 18 } else { 34 };
+                for (i, b) in piece.chunks_exact(per).enumerate() {
+                    let block = self.filled / 32 + i;
+                    let (row, k) = (block / nb, block % nb);
+                    let at = row / PACK * nb + k;
+                    d[at * PACK + row % PACK] = u16::from_le_bytes([b[0], b[1]]);
+                    let mut vals = [0i8; 32];
+                    if self.nibbles {
+                        for (j, &v) in b[2..].iter().enumerate() {
+                            vals[j] = (v & 0xF) as i8 - 8;
+                            vals[j + 16] = (v >> 4) as i8 - 8;
+                        }
+                    } else {
+                        vals.iter_mut().zip(&b[2..]).for_each(|(o, &v)| *o = v as i8);
+                    }
+                    for (g, four) in vals.chunks_exact(4).enumerate() {
+                        q[(at * 8 + g) * 64 + row % PACK * 4..][..4].copy_from_slice(four);
+                    }
+                }
+                self.filled += piece.len() / per * 32;
+            }
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Number of `touch` steps to cover the whole matrix.
+    pub fn touch_steps(&self) -> usize {
+        let bytes = match &self.w {
+            Weights::Float(w) => w.len() * 4,
+            Weights::Bf16(w) => w.len() * 2,
+            Weights::Q8 { d, q } => q.len() + d.len() * 2,
+        };
+        bytes.div_ceil(TOUCH_STEP)
+    }
+
+    /// Reads step `step` of the weights without computing anything, to bring them closer to the cores before the
+    /// product that will use them. Returns the number of bytes covered. Used while the computation
+    /// waits on the SSD: memory is then idle, so let it get ahead.
+    pub fn touch(&self, step: usize) -> usize {
+        let parts = self.touch_steps();
+        match &self.w {
+            Weights::Float(w) => skim(w, step, parts, |v| v.to_bits() as u64),
+            Weights::Bf16(w) => skim(w, step, parts, |&v| v as u64),
+            Weights::Q8 { d, q } => {
+                skim(q, step, parts, |&v| v as u64);
+                skim(d, step, parts, |&v| v as u64);
+            }
+        }
+        TOUCH_STEP
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.w {
+            Weights::Float(_) => "F32",
+            Weights::Bf16(_) => "BF16",
+            Weights::Q8 { .. } => "Q8_0",
+        }
+    }
+
+    /// Matrix × vectors product: `x` holds vectors of `cols` values laid end
+    /// to end, the output holds vectors of `rows` values.
+    pub fn mul(&self, x: &[f32]) -> Vec<f32> {
+        timed(|| format!("product {} {} x {}", self.kind(), self.rows, self.cols), || self.mul_plain(x))
+    }
+
+    /// The work is split into tiles: a few packs of rows × a few vectors. A
+    /// weight tile fits in the memory close to the core and serves all its vectors;
+    /// each output is computed by a single thread, so the split changes no rounding.
+    fn mul_plain(&self, x: &[f32]) -> Vec<f32> {
+        let (cols, rows) = (self.cols, self.rows);
+        let n = x.len() / cols;
+        let acts = par_map(n, |i| self.prepare(&x[i * cols..(i + 1) * cols]));
+        let packs = rows.div_ceil(PACK);
+        let pack_bytes = cols * PACK * if matches!(self.w, Weights::Float(_)) { 4 } else if matches!(self.w, Weights::Bf16(_)) { 2 } else { 1 };
+        // a single vector: as many parts as threads, without going below 128 KiB of weights
+        let tile = if n == 1 { packs.div_ceil(cores() * 2).max((128 << 10) / pack_bytes) } else { (96 << 10) / pack_bytes };
+        let tile = tile.max(1);
+        let group = 32;
+        let (tiles, groups) = (packs.div_ceil(tile), n.div_ceil(group));
+        let done = par_map(tiles * groups, |t| {
+            let (from, to) = (t / groups * tile, ((t / groups + 1) * tile).min(packs));
+            let vectors = t % groups * group..((t % groups + 1) * group).min(n);
+            let mut out = vec![0f32; vectors.len() * (to - from) * PACK];
+            self.packs_many(&acts[vectors], from, to, &mut out);
+            out
+        });
+        let mut out = vec![0f32; n * rows];
+        for (t, block) in done.iter().enumerate() {
+            let from = t / groups * tile * PACK;
+            let width = block.len() / ((t % groups * group..((t % groups + 1) * group).min(n)).len());
+            for (i, part) in block.chunks_exact(width).enumerate() {
+                let keep = width.min(rows - from);
+                out[(t % groups * group + i) * rows + from..][..keep].copy_from_slice(&part[..keep]);
+            }
+        }
+        out
+    }
+
+    /// Rounds the activations into the format matched to the weights, as llama.cpp does.
+    fn prepare(&self, v: &[f32]) -> Act {
+        match self.w {
+            Weights::Float(_) => Act::F(v.iter().map(|&a| a as f64).collect()),
+            Weights::Bf16(_) => Act::F(v.iter().map(|&a| round_bf16(a) as f64).collect()),
+            Weights::Q8 { .. } => {
+                // Q8_0, like `quantize_row_q8_0` on this processor.
+                let mut d = Vec::with_capacity(v.len() / 32);
+                let mut q = Vec::with_capacity(v.len());
+                for b in v.chunks_exact(32) {
+                    let max = b.iter().fold(0f32, |m, a| m.max(a.abs()));
+                    let id = if max != 0.0 { 127.0 / max } else { 0.0 };
+                    d.push(f16(to_f16(max / 127.0)));
+                    q.extend(b.iter().map(|&a| (a * id).round_ties_even() as i8));
+                }
+                let up = q.iter().map(|&v| v as u8 ^ 0x80).collect();
+                Act::Q8 { d, q, up }
+            }
+        }
+    }
+
+    /// The outputs of just a few rows, in the order of `rows`: for those rows, the
+    /// same bits as `mul` (same kernel, on each row's pack). Q8_0 weights.
+    pub fn mul_rows(&self, x: &[f32], rows: &[u32]) -> Vec<f32> {
+        let act = self.prepare(x);
+        const STEP: usize = 8;
+        par(rows.len().div_ceil(STEP), |c| {
+            let (mut out, mut have) = ([0f32; PACK], usize::MAX);
+            rows[c * STEP..((c + 1) * STEP).min(rows.len())]
+                .iter()
+                .map(|&r| {
+                    let pack = r as usize / PACK;
+                    if pack != have {
+                        self.packs(&act, pack, pack + 1, &mut out);
+                        have = pack;
+                    }
+                    out[r as usize % PACK]
+                })
+                .collect()
+        })
+    }
+
+    /// A sketch of the matrix: for each row, the sign of each of its weights (one bit,
+    /// 64 per word) and its norm. Used to quickly spot the rows that will give the largest
+    /// outputs (`Model::shortlist`). Q8_0 weights.
+    pub fn sketch(&self) -> (Vec<u64>, Vec<f32>) {
+        let Weights::Q8 { d, q } = &self.w else { unreachable!("sketch: Q8_0 weights expected") };
+        let (nb, words) = (self.cols / 32, self.cols / 64);
+        const STEP: usize = 4096;
+        let parts = par_map(self.rows.div_ceil(STEP), |c| {
+            let rows = c * STEP..((c + 1) * STEP).min(self.rows);
+            let (mut bits, mut norms) = (vec![0u64; rows.len() * words], Vec::with_capacity(rows.len()));
+            for (r, sign) in rows.zip(bits.chunks_exact_mut(words)) {
+                let (pack, line) = (r / PACK, r % PACK);
+                let mut sq = 0f64;
+                for k in 0..nb {
+                    let scale = f16(d[(pack * nb + k) * PACK + line]);
+                    let mut sum = 0i32;
+                    for c in 0..32 {
+                        let v = q[((pack * nb + k) * 8 + c / 4) * 64 + line * 4 + c % 4];
+                        sum += v as i32 * v as i32;
+                        if (v < 0) != (scale < 0.0) {
+                            sign[k / 2] |= 1 << (k % 2 * 32 + c);
+                        }
+                    }
+                    sq += (scale * scale) as f64 * sum as f64;
+                }
+                norms.push(sq.sqrt() as f32);
+            }
+            (bits, norms)
+        });
+        let (mut bits, mut norms) = (Vec::with_capacity(self.rows * words), Vec::with_capacity(self.rows));
+        for (b, n) in parts {
+            bits.extend(b);
+            norms.extend(n);
+        }
+        (bits, norms)
+    }
+
+    /// The outputs of packs `from..to` for several activation vectors, vector after
+    /// vector. Floats go through the multi-vector kernel: same bits, but the
+    /// weights are widened only once for all.
+    fn packs_many(&self, acts: &[Act], from: usize, to: usize, out: &mut [f32]) {
+        let cols = self.cols;
+        let floats = || -> Vec<&[f64]> {
+            acts.iter().map(|a| if let Act::F(x) = a { &x[..] } else { unreachable!("activations prepared for another format") }).collect()
+        };
+        match &self.w {
+            Weights::Q8 { d, q } if acts.len() > 1 => {
+                let xs: Vec<(&[u8], &[f32])> = acts
+                    .iter()
+                    .map(|a| if let Act::Q8 { d, up, .. } = a { (&up[..], &d[..]) } else { unreachable!("activations prepared for another format") })
+                    .collect();
+                kernel().q8_many(&q[from * cols * PACK..to * cols * PACK], &d[from * cols / 32 * PACK..to * cols / 32 * PACK], &xs, out)
+            }
+            Weights::Float(w) if acts.len() > 1 => kernel().f32_many(&w[from * cols * PACK..to * cols * PACK], &floats(), out),
+            Weights::Bf16(w) if acts.len() > 1 => kernel().bf16_many(&w[from * cols * PACK..to * cols * PACK], &floats(), out),
+            _ => out.chunks_exact_mut((to - from) * PACK).zip(acts).for_each(|(o, act)| self.packs(act, from, to, o)),
+        }
+    }
+
+    /// The outputs of packs `from..to` for already-rounded activations.
+    fn packs(&self, act: &Act, from: usize, to: usize, out: &mut [f32]) {
+        let cols = self.cols;
+        match (&self.w, act) {
+            (Weights::Float(w), Act::F(x)) => kernel().f32(&w[from * cols * PACK..to * cols * PACK], x, out),
+            (Weights::Bf16(w), Act::F(x)) => kernel().bf16(&w[from * cols * PACK..to * cols * PACK], x, out),
+            (Weights::Q8 { d, q }, Act::Q8 { d: xd, q: xq, .. }) => {
+                kernel().q8(&q[from * cols * PACK..to * cols * PACK], &d[from * cols / 32 * PACK..to * cols / 32 * PACK], xq, xd, out)
+            }
+            _ => unreachable!("activations prepared for another format"),
+        }
+    }
+}
+
+pub fn cores() -> usize {
+    crate::threads::count()
+}
+
+/// Computes `f(0)`, `f(1)`, … `f(n − 1)` on all cores and returns the results in order.
+/// Each result is computed by a single thread, start to finish: the split therefore
+/// changes no rounding.
+pub fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    crate::threads::run(n, &|i| *slots[i].lock().unwrap() = Some(f(i)));
+    slots.into_iter().map(|s| s.into_inner().unwrap().expect("missing result")).collect()
+}
+
+/// Like `par_map`, for result chunks to be glued end to end.
+pub fn par(n: usize, f: impl Fn(usize) -> Vec<f32> + Sync) -> Vec<f32> {
+    par_map(n, f).into_iter().flatten().collect()
+}
+
+/// Replaces each value with `f(rang, valeur)`, on all threads. Each value goes through the
+/// same computation as in serial: no rounding changes.
+pub fn each(v: &mut [f32], f: impl Fn(usize, f32) -> f32 + Sync) {
+    if v.len() < 1024 {
+        return v.iter_mut().enumerate().for_each(|(i, x)| *x = f(i, *x));
+    }
+    let step = v.len().div_ceil(cores()).max(256);
+    let parts: Vec<Mutex<&mut [f32]>> = v.chunks_mut(step).map(Mutex::new).collect();
+    crate::threads::run(parts.len(), &|p| parts[p].lock().unwrap().iter_mut().enumerate().for_each(|(i, x)| *x = f(p * step + i, *x)));
+}
+
+/// Applies `f(rang, morceau)` to each chunk of `size` values of `v`, on all threads.
+/// Each chunk is handled by a single thread, start to finish: no rounding changes.
+pub fn each_chunk(v: &mut [f32], size: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let parts: Vec<Mutex<&mut [f32]>> = v.chunks_mut(size).map(Mutex::new).collect();
+    crate::threads::run(parts.len(), &|p| f(p, &mut parts[p].lock().unwrap()));
+}
+
+/// Root-mean-square normalization, over groups of `n` values (`ggml_rms_norm`).
+pub fn rms_norm(x: &mut [f32], n: usize, eps: f32) {
+    for g in x.chunks_exact_mut(n) {
+        let sum: f64 = g.iter().map(|&a| (a * a) as f64).sum();
+        let scale = 1.0 / ((sum / n as f64) as f32 + eps).sqrt();
+        g.iter_mut().for_each(|a| *a *= scale);
+    }
+}
+
+/// "L2" normalization of the keys and queries of linear attention (`build_gdn_l2_norm`):
+/// each group of `n` values is divided by its norm.
+pub fn l2_norm(x: &mut [f32], n: usize, eps: f32) {
+    rms_norm(x, n, eps / n as f32);
+    let k = 1.0 / (n as f32).sqrt();
+    x.iter_mut().for_each(|a| *a *= k);
+}
+
+/// The dot products of `a` with each of the rows `rows`, added to `out`, with the same
+/// rounding as phase 1: each row adds its products in order, in double precision.
+/// Eight rows advance together, so the processor does not wait for the end of an addition
+/// before starting the next. The product of two single-precision floats is exact in double
+/// precision: doing it in a single instruction with the sum (`mul_add`) changes no bit.
+pub fn dots<'a>(a: &[f32], rows: impl Iterator<Item = &'a [f32]>, out: &mut Vec<f32>) {
+    let a: Vec<f64> = a.iter().map(|&x| x as f64).collect();
+    let rows: Vec<&[f32]> = rows.map(|r| &r[..a.len()]).collect();
+    for group in rows.chunks(8) {
+        let mut acc = [-0.0f64; 8];
+        if let Ok(g) = <[&[f32]; 8]>::try_from(group) {
+            for (j, &x) in a.iter().enumerate() {
+                for (s, r) in acc.iter_mut().zip(&g) {
+                    *s = x.mul_add(r[j] as f64, *s);
+                }
+            }
+        } else {
+            for (s, r) in acc.iter_mut().zip(group) {
+                *s = a.iter().zip(*r).fold(*s, |sum, (&x, &y)| x.mul_add(y as f64, sum));
+            }
+        }
+        out.extend(acc[..group.len()].iter().map(|&s| s as f32));
+    }
+}
+
+/// The dot products of 8 vectors `a` (end to end, `n` values each) with each of the
+/// rows `rows`: returns, row after row, its 8 products. Same rounding as `dots`. The 8 vectors
+/// are stored side by side: one value of the row
+/// serves all 8 at once, in a register, and 4 rows advance together.
+pub fn dots8<'a>(a: &[f32], n: usize, rows: impl Iterator<Item = &'a [f32]>) -> Vec<f32> {
+    let side: Vec<[f64; 8]> = (0..n).map(|j| std::array::from_fn(|l| a[l * n + j] as f64)).collect();
+    let rows: Vec<&[f32]> = rows.map(|r| &r[..n]).collect();
+    let mut out = Vec::with_capacity(rows.len() * 8);
+    let add = |sums: &mut [f64; 8], x: f32, q: &[f64; 8]| {
+        let x = x as f64;
+        sums.iter_mut().zip(q).for_each(|(s, &y)| *s = x.mul_add(y, *s));
+    };
+    for group in rows.chunks(4) {
+        let mut acc = [[-0.0f64; 8]; 4];
+        if let Ok(g) = <[&[f32]; 4]>::try_from(group) {
+            for (j, q) in side.iter().enumerate() {
+                for (sums, r) in acc.iter_mut().zip(&g) {
+                    add(sums, r[j], q);
+                }
+            }
+        } else {
+            for (sums, r) in acc.iter_mut().zip(group) {
+                side.iter().zip(*r).for_each(|(q, &x)| add(sums, x, q));
+            }
+        }
+        acc[..group.len()].iter().for_each(|sums| out.extend(sums.iter().map(|&s| s as f32)));
+    }
+    out
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}

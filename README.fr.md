@@ -1,0 +1,150 @@
+# qk
+
+*[English version](README.md)*
+
+Un moteur d'inférence écrit en Rust, sans aucune dépendance, pour faire tourner **Qwen4-35B-A3B** (fichier GGUF Q4_K_M, 32,9 Go) sur un PC sans carte graphique. But : le faire tenir sous 8 Go de mémoire vive en lisant les experts du modèle directement sur le SSD, et aller plus vite que llama.cpp dans ces conditions.
+
+Le projet avance par phases. Chaque phase se termine par des portes : des seuils chiffrés, mesurés par une commande rangée dans ce dépôt. La [version anglaise](README.md) est la référence : elle est mise à jour en premier et liste les limites connues.
+
+## Où en est le projet
+
+| Phase | Objet | État |
+|---|---|---|
+| 0 | Valider le projet avant d'écrire le moteur | faite |
+| 1 | Un moteur juste | faite, 4 portes sur 4 |
+| 2 | Sous 8 Go | faite, 3 portes sur 3 |
+| 3 | La vitesse | fermée sur la version 0.3.1 (étiquette `v0.3.1`) : plus rapide que llama.cpp sous 8 Go, 2 portes sur 5, les 3 seuils de vitesse non atteints |
+| 4 | MTP (plusieurs mots par passe) | fermée sur la version 0.4.0 (étiquette `v0.4.0`) : texte identique avec et sans le module ; 13,99 mots/s sous 8 Go contre 10,78 sans, soit 1,298 fois pour un seuil de 1,3 |
+| 5 | Le produit | faite, 4 portes sur 4 (étiquette `v0.5.0`) : outils dans l'API, OpenCode mène une tâche au bout, toutes les portes précédentes repassent ; sous 8 Go et avec 2 cœurs occupés par d'autres programmes, 13,26 mots/s contre 8,59 pour llama.cpp. Puis le démarrage (étiquette `v0.6.0`) : la lecture est gardée sur le disque, le premier message d'OpenCode reçoit sa réponse après 89 s au tout premier lancement et 5 s ensuite ; la version 0.6.1 (ce dépôt, moteur en anglais) a repassé toute la batterie le 19 décembre 2026 : 10,92 mots/s sous 8 Gio, 14,45 avec le module MTP, réponse au premier message d'OpenCode après 74 s puis 4 s |
+| 6 | Publication | ce dépôt |
+
+Fin de phase 1, mesuré contre llama.cpp b13435 :
+
+- chaque opération des 40 couches colle à celle de llama.cpp à 0,026 % près, avec les mêmes experts choisis ;
+- sur 3 267 mots, le moteur choisit le même mot que llama.cpp dans 93,5 % des cas, exactement comme llama.cpp comparé à lui-même (ce modèle amplifie les arrondis) ;
+- le client OpenAI officiel discute avec le moteur sans modification.
+
+Phase 2, mesuré sous un plafond de 8 Gio, le reste de la mémoire de la machine verrouillé :
+
+- le moteur occupe au plus 7,1 Go, en lisant les experts directement sur le SSD et en en gardant 4 Go en mémoire ;
+- ses sorties sont identiques, au bit près, à celles de la phase 1 ;
+- il attend le SSD 21 ms par mot écrit.
+
+Phase 3, sous le même plafond de 8 Gio :
+
+- le moteur écrit 10,8 mots par seconde, contre 2,5 en fin de phase 2. llama.cpp, sous le même plafond, en écrit 8,8 ;
+- ses sorties sont toujours identiques, au bit près, à celles de la phase 1 ;
+- le seuil visé par le plan (11,2 mots par seconde) n'est pas atteint. Le calcul est limité par le débit de la mémoire, et les lectures du SSD par le débit du SSD ;
+- sans limite de mémoire : 12,4 mots par seconde en écriture (llama.cpp : 14,2) et 37,6 en lecture du prompt (llama.cpp : 65,9).
+
+Phase 5, sur la version 0.5.0 :
+
+- l'API gère les outils (appels de fonctions) et les séquences d'arrêt ; le client OpenAI officiel passe 15 vérifications sur 15, et OpenCode mène une petite tâche d'agent au bout (lire un fichier, en écrire un autre) ;
+- un seul exécutable de 1,01 Mo, aucune bibliothèque externe, 6 570 lignes de Rust ;
+- sous 8 Gio avec le module MTP : 13,72 mots par seconde sur machine calme, 13,26 quand d'autres programmes occupent 2 cœurs sur 6. llama.cpp dans les mêmes conditions : 8,78 et 8,59 ;
+- limite connue : la lecture d'un long prompt reste lente (37 mots par seconde, 31 sur les 10 700 mots du premier message d'OpenCode, qui attend donc près de 6 minutes).
+
+Le démarrage, après la version 0.5.0 :
+
+- le moteur garde sur le disque la lecture du mode d'emploi et des outils d'un agent, et la reprend aux lancements suivants. Avec le réglage d'OpenCode conseillé plus bas, la réponse au premier message commence après 89 s au tout premier lancement, puis après 5 s ;
+- la réponse est la même, au bit près, qu'avec une lecture complète.
+
+Chaque version figée passe une batterie de contrôle (`./p3_batterie.sh`) : calcul identique au bit près, même tirage donc même réponse quels que soient les réglages, vitesse stable sur trois essais, et 8 tâches vérifiables (du code Rust compilé et testé, des questions sur de vrais fichiers) réussies sur 3 tirages.
+
+Ce que le moteur ne fait pas : les images, les sorties contraintes (`response_format`), plusieurs requêtes à la fois (elles passent l'une après l'autre), l'outil imposé (`tool_choice` autre que `none` : le modèle décide). Il vise un processeur avec AVX-512 sous Windows ; compilé sur une machine sans AVX-512, il se rabat sur un calcul simple, juste mais lent.
+
+## Compiler
+
+Il faut Rust (testé avec 1.98), sous Windows, et le fichier du modèle, qui n'est pas dans ce dépôt : les fichiers viennent de `ggml-org/Qwen4-35B-A3B-GGUF` sur Hugging Face (les trois parties `Q4_K_M` et, pour le module MTP, `mtp-Qwen4-35B-A3B-Q4_0.gguf`).
+
+```
+cd moteur
+cargo build --release
+```
+
+L'exécutable est `moteur/target/release/qk.exe` (un peu moins de 1 Mo, aucune bibliothèque externe).
+
+## S'en servir
+
+Discuter dans le terminal :
+
+```
+qk chat <modèle.gguf> --reasoning off
+```
+
+Ouvrir l'API locale compatible OpenAI (`http://127.0.0.1:8080/v1`) :
+
+```
+qk serve <modèle.gguf>
+```
+
+Options communes : `--saved <dossier>|off` (où le serveur garde ses lectures, voir plus bas), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <Go>` pour la mémoire donnée au cache d'experts (4 par défaut ; le moteur occupe environ 3 Go de plus) et `--threads <N>` pour le nombre de fils de calcul (un par cœur par défaut).
+
+Plusieurs mots par passe (phase 4) : `--mtp <module.gguf>` joint le module MTP du modèle (fichier `mtp-…gguf` publié à côté du modèle). Le module propose les mots suivants, le modèle les vérifie dans la même passe et ne garde que ceux qu'il aurait écrits lui-même : le texte est le même que sans le module, au mot près. Réglages : `--ahead <N>` (mots proposés par passe, 2 par défaut ; 0 pour ne rien proposer), `--sure <P>` (ne proposer que si le module est sûr à ce point, 0.7 par défaut), `--shortlist <N>` (le module ne note que ses N meilleurs mots, 256 par défaut ; 0 pour tout le vocabulaire).
+
+### Les outils et OpenCode
+
+L'API accepte les outils du format OpenAI (`tools`, réponses `tool_calls`, messages `tool`), d'un bloc comme au fil de l'eau. Les outils sont présentés au modèle exactement comme le fait le gabarit de son fichier, et ses appels sont rendus au client en JSON, chaque argument au type que l'outil déclare.
+
+Pour brancher OpenCode, un fichier `opencode.json` à la racine du projet où tu travailles suffit. Voici le réglage conseillé :
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "qk": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "qk (local)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "pas-besoin" },
+      "models": { "qwen4-35b-a3b": { "name": "Qwen4 35B A3B", "limit": { "context": 65536, "output": 4096 } } }
+    }
+  },
+  "model": "qk/qwen4-35b-a3b",
+  "small_model": "qk/qwen4-35b-a3b",
+  "permission": { "bash": "ask", "edit": "allow", "webfetch": "deny", "skill": "deny", "task": "deny", "todowrite": "deny" },
+  "agent": {
+    "title": { "disable": true },
+    "build": { "prompt": "You are a coding agent working in the user's project folder through tools. Read a file before you change it. Act with the tools instead of describing what you would do. Make the smallest change that does what was asked, and nothing else. When the task is done, say so in one or two sentences, in the user's language." }
+  }
+}
+```
+
+Les trois dernières lignes de réglage servent à raccourcir le premier message, que le moteur doit lire en entier avant de répondre :
+
+- `permission` retire les outils dont un modèle local se passe (web, sous-agents, liste de tâches, compétences). Restent les commandes shell (OpenCode te demande avant chacune), la lecture, la recherche et l'écriture de fichiers.
+- `agent.title` : OpenCode ne demande plus au modèle un titre pour chaque discussion. Cette demande passait avant ton message.
+- `agent.build.prompt` : un mode d'emploi de quelques lignes à la place de celui d'OpenCode, qui fait 2 000 mots. Enlève cette ligne pour garder celui d'OpenCode : c'est le réglage « léger » du tableau.
+
+**Le premier message.** Temps entre l'envoi de ton premier message et le début de la réponse, mesuré avec OpenCode 1.18.31 et le module MTP, le moteur relancé avant chaque essai (`./p5_demarrage.sh`) :
+
+| Réglage d'OpenCode | Premier message | Tout premier lancement | Lancements suivants | Premier changement de dossier |
+|---|---|---|---|---|
+| conseillé (court) | 3 422 mots | 89 s | 5 s | 17 s |
+| léger | 5 181 mots | 2 min 41 | 5 s | 34 s |
+| aucun (seulement le branchement) | 12 369 mots | 6 min 43 | 11 s | 3 min 19 |
+
+Le tout premier lancement lit tout le mode d'emploi et les outils : c'est la vitesse de lecture du moteur, environ 35 mots par seconde. Ensuite le moteur ne le relit plus, même après un redémarrage : **il garde sa lecture sur le disque**.
+
+- Pendant qu'il lit un long début de discussion, le moteur écrit l'état de sa mémoire à quelques endroits du texte. Quand une discussion commence par les mêmes mots, il recharge le point le plus loin possible et ne lit que la suite. L'état rechargé est le même, au bit près, que celui d'une lecture complète : la réponse est la même (`python -I p5_garde.py`).
+- OpenCode écrit le nom de ton dossier de travail et la date du jour dans son mode d'emploi. Tout ce qui vient après doit être relu quand l'un des deux change. Avec le réglage conseillé il ne vient presque rien après ; sans réglage, il y vient la liste de tes compétences (5 000 mots sur la machine de mesure).
+- Les lectures sont dans un dossier `qk-saved` à côté du modèle : de 0,2 à 1,5 Go chacune, 6 Go au plus, les plus anciennes partent d'elles-mêmes. Elles contiennent les mots du début de tes discussions. `--saved <dossier>` les range ailleurs, `--saved off` n'en garde aucune.
+
+Dans une même discussion, les messages suivants ne relisent que ce qui est nouveau : le moteur garde en mémoire ce qu'il a lu, et un repère posé à la fin de chaque prompt lui évite de tout relire quand le client renvoie la réponse précédente sans sa réflexion. Pendant une longue lecture, le serveur envoie un signe de vie au client. La mémoire grandit d'environ 58 Mo par millier de mots de discussion : avec le cache de 4 Go, le moteur reste sous 8 Go jusque vers 15 000 mots ; au-delà, baisse `--cache`.
+
+Autres commandes, pour vérifier et mesurer le moteur : `qk info`, `qk tok`, `qk verify`, `qk chain`, `qk agree`, `qk template`, `qk bench`, `qk kernels`.
+
+## Ce qu'il y a dans le dépôt
+
+| Chemin | Contenu |
+|---|---|
+| `moteur/` | le moteur `qk`, en Rust |
+| `p0_*` | phase 0 : mesures de llama.cpp, simulateur de cache d'experts, protocole de mémoire limitée |
+| `p1_*` | phase 1 : relevé des valeurs internes de llama.cpp et scripts des portes (`p1_1.sh` à `p1_3.sh`, `p1_4_*.py`) |
+| `p2_*` | phases 2 et 3 : scripts des portes (`p2_2.sh` pour les sorties, `p2_protocole.sh` pour la mémoire et la vitesse sous plafond) |
+| `p3_*` | phase 3 : la batterie de contrôle d'une version (`p3_batterie.sh`) |
+| `p5_*` | phase 5 : test avec OpenCode (`p5_opencode.sh`), contrôle du repère de fin de prompt (`p5_repere.py`), test en charge (`p5_charge.sh`, `p5_charge.c`) ; le démarrage : ce qu'OpenCode envoie (`p5_capture.py`, `p5_prefixe.sh`), la lecture gardée contre la lecture complète (`p5_garde.py`), le temps avant la première réponse (`p5_demarrage.sh`) ; toutes les portes d'un coup (`p5_3.sh`) |
+| `qk_*.c`, `qkernels.h`, `build.ps1` | premiers essais de noyaux de calcul en C (AVX2, AVX-512), avant le moteur |
+
+Les scripts des portes attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ces deux dossiers ne sont pas versionnés.
+
+Licence MIT, voir [LICENSE](LICENSE). Les tables Unicode de `moteur/src/unicode_data.rs` sont générées à partir de celles de llama.cpp (licence MIT, voir [THIRD_PARTY.md](THIRD_PARTY.md)).

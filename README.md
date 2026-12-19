@@ -1,0 +1,174 @@
+# qk
+
+*[Version française](README.fr.md)*
+
+An inference engine written from scratch in Rust, with no dependency at all, that runs **Qwen4-35B-A3B** (a 35-billion-parameter model, 32.9 GB as a Q4_K_M GGUF file) on a PC **without a graphics card, in under 8 GB of RAM**.
+
+It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
+
+This is a learning project. Every number below was measured on one machine, by a script kept in this repository, against llama.cpp on the same machine.
+
+## Numbers
+
+Machine: Ryzen 5 7600 (6 cores, AVX-512), 32 GB of DDR5-6000, NVMe SSD (Crucial P3 Plus), Windows 11. Same model file for both engines, 4 questions, 600 tokens written per question. llama.cpp is build b13435, driven through its library, without the MTP module.
+
+**Under an 8 GiB memory cap** (hard limit on the process, and the rest of the machine's memory locked by another program so the file cache cannot help):
+
+| | qk | llama.cpp |
+|---|---|---|
+| Writing, tokens per second | **10.9** | 8.8 |
+| Writing, with the model's MTP module | **14.4** | not measured |
+| Peak memory | 7.1 GB (7.4 with the module) | |
+
+**Without a memory limit**, llama.cpp is the faster of the two:
+
+| | qk | llama.cpp |
+|---|---|---|
+| Writing, tokens per second | 13.0 | **14.2** |
+| Reading the prompt, tokens per second | 41 | **65.9** |
+
+The rest:
+
+- qk's outputs match llama.cpp's: every operation of the 40 layers within 0.026 %, same experts chosen; over 3,267 tokens it picks the same token as llama.cpp 93.5 % of the time, which is exactly how often llama.cpp agrees with itself from one run to the next (this model amplifies rounding).
+- With the MTP module the text is identical, token for token, to the text without it: the module only proposes, the model checks.
+- A single executable of about 1 MB, no external library, about 6,600 lines of Rust plus generated Unicode tables.
+- The official OpenAI client talks to it unmodified, and OpenCode carries agent tasks through (read files, write files, run commands).
+
+## Limits
+
+Read these before you try it:
+
+- **Windows only**, and the fast kernels need **AVX-512 with VNNI** (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without AVX-512 it falls back on a simple computation, correct but slow.
+- **One model**: Qwen4-35B-A3B, Q4_K_M. It is not a general GGUF runner.
+- **Reading a prompt is slow**: 35 to 41 tokens per second, against 66 for llama.cpp. An agent's first message (thousands of tokens of instructions and tools) therefore waits: 74 s with the OpenCode setting recommended below, more than 6 minutes without it. The engine saves that read to disk, so it is paid once (see below).
+- **In an agent loop, the engine reads its own previous answer again** when the client sends it back without its reasoning. After writing a 3,000-token file, the next step waits about 95 s before it starts. Not fixed yet.
+- Three speed thresholds I had set myself were not reached (they are listed with the others below).
+- One request at a time. No images, no constrained outputs (`response_format`), no forced tool (`tool_choice` other than `none`: the model decides).
+
+## Build
+
+You need Rust (tested with 1.98) on Windows.
+
+```
+cd moteur
+cargo build --release
+```
+
+The executable is `moteur/target/release/qk.exe`.
+
+The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others.
+
+## Use
+
+Chat in the terminal:
+
+```
+qk chat <model.gguf> --reasoning off
+```
+
+Open the local OpenAI-compatible API (`http://127.0.0.1:8080/v1`):
+
+```
+qk serve <model.gguf>
+```
+
+Common options: `--saved <dir>|off` (where the server keeps its saved reads, see below), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <GB>` for the memory given to the expert cache (4 by default; the engine takes about 3 GB more) and `--threads <N>` for the number of compute threads (one per core by default).
+
+Several tokens per pass: `--mtp <module.gguf>` joins the model's MTP module. The module proposes the next tokens, the model checks them in the same pass and keeps only those it would have written itself. Settings: `--ahead <N>` (tokens proposed per pass, 2 by default; 0 to propose none), `--sure <P>` (propose only when the module is at least this sure, 0.7 by default), `--shortlist <N>` (the module scores only its N best tokens, 256 by default; 0 for the whole vocabulary).
+
+### Tools and OpenCode
+
+The API accepts tools in the OpenAI format (`tools`, `tool_calls` answers, `tool` messages), in one block as well as streamed. Tools are shown to the model exactly as the template in its file does, and its calls are returned to the client as JSON, each argument with the type the tool declares.
+
+To plug in OpenCode, an `opencode.json` file at the root of the project you work in is enough. Here is the recommended setting:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "qk": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "qk (local)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "not-needed" },
+      "models": { "qwen4-35b-a3b": { "name": "Qwen4 35B A3B", "limit": { "context": 65536, "output": 4096 } } }
+    }
+  },
+  "model": "qk/qwen4-35b-a3b",
+  "small_model": "qk/qwen4-35b-a3b",
+  "permission": { "bash": "ask", "edit": "allow", "webfetch": "deny", "skill": "deny", "task": "deny", "todowrite": "deny" },
+  "agent": {
+    "title": { "disable": true },
+    "build": { "prompt": "You are a coding agent working in the user's project folder through tools. Read a file before you change it. Act with the tools instead of describing what you would do. Make the smallest change that does what was asked, and nothing else. When the task is done, say so in one or two sentences, in the user's language." }
+  }
+}
+```
+
+The last three settings shorten the first message, which the engine has to read in full before it answers:
+
+- `permission` removes the tools a local model can do without (web, sub-agents, to-do list, skills). What remains: shell commands (OpenCode asks you before each one), and reading, searching and writing files.
+- `agent.title`: OpenCode no longer asks the model for a title for each conversation. That request went before your message.
+- `agent.build.prompt`: instructions of a few lines instead of OpenCode's own, which are 2,000 tokens long. Remove this line to keep OpenCode's: that is the "light" setting of the table.
+
+**The first message.** Time between sending your first message and the start of the answer, measured with OpenCode 1.18.31 and the MTP module, the engine restarted before each run (`./p5_demarrage.sh`):
+
+| OpenCode setting | First message | Very first launch | Later launches | First change of folder |
+|---|---|---|---|---|
+| recommended (short) | 3,426 tokens | 74 s | 4 s | 12 s |
+| light | 5,181 tokens | 2 min 41 | 5 s | 34 s |
+| none (only the provider) | 12,369 tokens | 6 min 43 | 11 s | 3 min 19 |
+
+The first row was measured on version 0.6.1, the other two on version 0.6.0.
+
+The very first launch reads all the instructions and tools, at the engine's reading speed. After that the engine does not read them again, even after a restart: **it saves its read to disk**.
+
+- While it reads a long conversation start, the engine writes the state of its memory at a few places in the text. When a conversation starts with the same tokens, it reloads the furthest checkpoint and reads only what follows. The reloaded state is the same, bit for bit, as that of a complete read: the answer is the same (`python -I p5_garde.py`).
+- OpenCode writes the name of your working folder and today's date in its instructions. Everything after them has to be read again when either changes. With the recommended setting almost nothing comes after.
+- The reasoning level is written at the very start of the prompt: a read saved with one `--reasoning` level does not serve another.
+- Saved reads live in a `qk-saved` folder next to the model: 0.2 to 1.5 GB each, 6 GB at most, the oldest leave by themselves. They contain the tokens of the start of your conversations. `--saved <dir>` keeps them elsewhere, `--saved off` keeps none.
+
+Within one conversation, later messages only read what is new. Memory grows by about 58 MB per thousand tokens of conversation: with the 4 GB cache, the engine stays under 8 GB up to about 15,000 tokens; beyond that, lower `--cache`.
+
+Other commands, to verify and measure the engine: `qk info`, `qk tok`, `qk verify`, `qk chain`, `qk agree`, `qk template`, `qk bench`, `qk kernels`.
+
+## How it was built and measured
+
+The project moved in phases. Each phase ended with gates: numeric thresholds written down before the work, each measured by a script of this repository. Gates that were not reached are listed as such.
+
+| Phase | Purpose | Result |
+|---|---|---|
+| 0 | Validate the idea before writing the engine | llama.cpp measured under the same memory cap; expert cache simulated from real traces |
+| 1 | A correct engine | 4 gates out of 4: tokenizer, every operation against llama.cpp, same text, OpenAI API |
+| 2 | Under 8 GB | 3 gates out of 3: 7.1 GB at most, outputs bit-identical to phase 1, 21 ms of SSD wait per token |
+| 3 | Speed | 2 gates out of 5: faster than llama.cpp under 8 GB, but my three speed thresholds were not reached (11.2 tokens/s under the cap; llama.cpp's speed without a cap, for writing and for reading) |
+| 4 | MTP (several tokens per pass) | identical text with and without the module; 1.298 times faster when the phase closed, for a threshold of 1.3; 1.32 on the current version |
+| 5 | The product | 4 gates out of 4: tools in the API, OpenCode carries a task through, every earlier gate passes again; then the start-up (reads saved to disk) |
+
+Each frozen version passes a control battery (`./p3_batterie.sh`, `./p5_3.sh`): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
+
+The numbers at the top of this page are those of version 0.6.1, the code in this repository, which passed the whole battery on December 19, 2026:
+
+- tokenizer: 1,208 texts split identically out of 1,208;
+- every operation against llama.cpp: under the threshold; same top token as llama.cpp on 93.48 % of 3,267 positions (llama.cpp against itself: 93.48 %);
+- chat template: 52 renderings identical out of 52; official OpenAI client: 15 checks out of 15;
+- outputs bit-identical to phase 1; same answer under 7 different settings; 24 checkable tasks right out of 24;
+- saved read against complete read: same memory, same answer;
+- under the 8 GiB cap: 10.92 tokens/s over three runs (10.84 to 10.97), 7.07 GB at most; with the MTP module 14.45 tokens/s, 7.38 GB at most, 20 ms of SSD wait per token, same answers as without the module;
+- without a memory limit: 13.04 tokens/s when writing, 3,267 tokens read in 79 s.
+
+## What is in the repository
+
+| Path | Content |
+|---|---|
+| `moteur/` | the `qk` engine, in Rust (`moteur` is French for engine) |
+| `p0_*` | phase 0: llama.cpp measurements, expert-cache simulator, limited-memory protocol |
+| `p1_*` | phase 1: dump of llama.cpp's internal values and gate scripts |
+| `p2_*` | phases 2 and 3: gate scripts (`p2_2.sh` for the outputs, `p2_protocole.sh` for memory and speed under the cap) |
+| `p3_*` | the control battery of a version (`p3_batterie.sh`) |
+| `p5_*` | phase 5: OpenCode test, test under load, saved read against complete read (`p5_garde.py`), time before the first answer (`p5_demarrage.sh`), all gates at once (`p5_3.sh`) |
+| `qk_*.c`, `qkernels.h`, `build.ps1` | first attempts at compute kernels in C (AVX2, AVX-512), before the engine |
+
+The engine's code, comments and messages are in English. The measurement scripts are my workshop: their names, comments and output are in French, and they expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The Unicode tables in `moteur/src/unicode_data.rs` are generated from llama.cpp's (MIT, see [THIRD_PARTY.md](THIRD_PARTY.md)).

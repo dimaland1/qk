@@ -1,0 +1,163 @@
+# Journal des mesures
+
+Règle 6 du plan : chaque mesure est notée ici avec sa date et sa commande. Les commandes se lancent depuis ce dossier, dans Git Bash.
+
+## 17 décembre 2026 — phase 0
+
+### Fichier cible
+
+- `Qwen4-35B-A3B-Q4_K_M` de `ggml-org`, 3 morceaux, 32,9 Go, dans `dl_qwen4/`.
+- Tailles et empreintes SHA-256 identiques à celles publiées par Hugging Face (`build/qwen4_sha256.txt`, `build/qwen4_sha256_local.txt`).
+
+### SSD (Crucial P3 Plus, secteur physique 4 096 octets, logique 512)
+
+Commande : `./build/qk_disk.exe dl_llamacpp/dl_model/mistral-7b-instruct-v0.2.Q4_0.gguf` — résultat complet dans `build/qk_disk.txt`. Lecture directe, sans cache Windows.
+
+| Taille de lecture | En parallèle | Débit | Lectures par seconde |
+|---|---|---|---|
+| continue, 8 Mio | 1 | 3,70 Go/s | — |
+| 576 Kio (un bloc d'expert) | 1 | 1,48 Go/s | 2 502 |
+| 576 Kio | 16 | 4,41 Go/s | 7 482 |
+| 4 Kio (une ligne Engram) | 16 | 0,48 Go/s | 116 708 |
+
+Non mesuré : la température du SSD (lecture refusée sans droits administrateur).
+
+### Ce qu'une limite mémoire Windows bride
+
+Commande : `./build/p0_jobtest.exe dl_llamacpp/dl_model/mistral-7b-instruct-v0.2.Q4_0.gguf` — résultat dans `build/p0_jobtest.txt`.
+
+- Sous un Job Object limité à 1 Gio, un fichier de 3,83 Gio ouvert en mmap est lu en entier : mémoire résidente 3,83 Gio, mémoire réservée 0,01 Gio. **La limite du Job Object ne bride pas un fichier en mmap.**
+- La même limite refuse bien une réservation ordinaire de 2 Gio.
+- Avec en plus un plafond dur de 1 Gio sur la mémoire résidente, le compteur reste à 1,00 Gio, mais le fichier est relu en entier à 2,8 Gio/s contre 1,2 au premier passage. C'est compatible avec des pages gardées par le cache de Windows hors du compteur ; ce test ne le prouve pas à lui seul.
+
+Conséquence : le protocole « 8 Go » empile trois verrous (voir le plan, phase 0, étape 3).
+
+### llama.cpp b13435 sur Qwen4, sans limite de mémoire
+
+Commande : `./dl_llamacpp/bin/llama-bench.exe -m dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf -p 256 -n 96 -r 2 -t 4,6,12 -o md` — résultat dans `build/qwen4_bench.md`. Mémoire libre avant l'essai : 22,6 Go.
+
+| Threads | Lecture du prompt (mots/s) | Génération (mots/s) |
+|---|---|---|
+| 4 | 54,3 | 13,6 |
+| 6 | 65,9 | 13,9 |
+| 12 | 91,6 | 13,6 |
+
+### Porte P0.1 — passée
+
+llama.cpp produit du texte cohérent avec ce fichier (français et code), et l'enregistreur `p0_trace` capte les 8 experts choisis dans chacune des 40 couches (numéros de 0 à 255, aucun doublon dans un même choix). Essai : `build/p0_mini.txt`, 120 mots générés.
+
+Deux erreurs de mon enregistreur corrigées en route, sans effet sur les mesures ci-dessus : une bibliothèque C++ incompatible chargée au lancement, et une lecture du tenseur d'experts qui ignorait qu'il s'agit d'une vue à lignes espacées.
+
+### Enregistrement des experts
+
+Commande : `./build/p0_trace.exe dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf p0_questions.txt build/p0_trace.bin 1100 "$PWD/dl_llamacpp/bin" 6` (avec `dl_llamacpp/bin` dans le PATH) — journal dans `build/p0_trace.log`.
+
+- 20 questions (5 en français, 5 en anglais, 5 de code, 5 de conversation), 21 618 mots générés, 1 014 mots lus.
+- Vitesse de llama.cpp pendant l'enregistrement : 14,15 mots par seconde. L'observation des experts ne le ralentit pas de façon mesurable.
+
+### Simulation du cache d'experts — porte P0.2
+
+Commande : `python -I p0_sim.py build/p0_trace.bin 4.0` — résultat complet dans `build/p0_sim.txt`. Les vitesses ci-dessous sont des calculs à partir de mesures, pas des mesures.
+
+- 10 148 experts sur 10 240 servent au moins une fois : aucun expert n'est inutile.
+- Les 22 % d'experts les plus demandés ne couvrent que 55 % des demandes. Il n'existe pas de petit noyau d'experts « populaires ».
+- En revanche 45 % des experts d'un mot étaient déjà demandés par le mot précédent. C'est la réutilisation récente qui fait marcher le cache.
+
+| Cache | Règle | Experts trouvés | Mots par seconde (calcul) |
+|---|---|---|---|
+| 1 Go | dernier utilisé | 54,5 % | 8,8 |
+| 2 Go | dernier utilisé | 71,2 % | 10,7 |
+| **4 Go** | **dernier utilisé** | **86,2 %** | **13,2** |
+| 4 Go | liste fixe apprise sur d'autres textes | 45,8 % | 8,1 |
+| 6 Go | dernier utilisé | 93,0 % | 14,7 |
+
+Par type de texte, à 4 Go : français 87,1 %, anglais 86,7 %, code 83,3 %, conversation 87,6 %.
+
+Limites de ce calcul :
+- il suppose que le moteur calcule aussi vite que la mémoire le permet ; llama.cpp, tout en mémoire, fait 14,2 mots par seconde là où ce calcul en donnerait 17 ;
+- il suppose 16 lectures en parallèle, alors qu'avec 86 % d'experts trouvés il n'en reste que 3 ou 4 à lancer par couche.
+
+Recalcul prudent, à partir de la vitesse réelle de llama.cpp (70 ms par mot) et de 132 lectures par mot : 10,9 mots par seconde avec 4 lectures en parallèle (6 337 lectures/s mesurées), 8,1 si les lectures se font une par une (2 502 lectures/s).
+
+**P0.2 (au moins 6 mots par seconde en simulation) : passée**, y compris avec le recalcul le plus prudent.
+
+### Simulation du MTP — porte P0.4
+
+Même commande. Cache de 4 Go, règle « dernier utilisé ».
+
+| Mots vérifiés par passe | Experts différents par couche | Experts trouvés | Gain si tout est accepté |
+|---|---|---|---|
+| 1 | 8,0 | 86,2 % | 1,00 |
+| 2 | 12,4 | 82,1 % | 1,55 |
+| 3 | 16,0 | 79,2 % | 1,91 |
+| 4 | 19,2 | 76,8 % | 2,18 |
+
+C'est un plafond : il suppose que tous les mots proposés sont acceptés et que le module MTP ne coûte rien. Le taux d'acceptation réel n'est pas mesuré.
+
+**P0.4 (gain simulé d'au moins 1,3) : passée comme plafond, non prouvée comme gain réel.**
+
+### llama.cpp sous plafond — porte P0.3
+
+Lanceur : `build/p0_cap.exe <Gio résidents> <Gio réservés> <commande>`. Essais avec `llama-bench -p 256 -n 128 -r 1 -t 6` (mots tirés au hasard, pas du vrai texte).
+
+| Réglage | Pic résident | Pic réservé | Génération (mots/s) |
+|---|---|---|---|
+| par défaut, sans plafond | 23,62 Gio | 17,99 Gio | 12,5 |
+| par défaut, plafond résident 8 Gio | 8,00 Gio | 17,99 Gio | 11,4 |
+| par défaut, plafonds résident et réservé 8 Gio | — | — | refuse de démarrer |
+| `--repack 0`, sans plafond | 12,55 Gio | 1,09 Gio | 14,3 |
+| `--repack 0`, plafonds 8 Gio | 8,00 Gio | 1,09 Gio | 11,75 |
+| `--repack 0`, plafonds 8 Gio + programme témoin | 8,00 Gio | 1,09 Gio | 8,3 (64 mots seulement) |
+
+Ce que ça montre :
+- Par défaut, llama.cpp recopie les experts dans 18 Gio de mémoire ordinaire. Sous une vraie limite de 8 Gio, il ne démarre pas (« unable to allocate CPU_REPACK buffer »).
+- Avec `--repack 0`, il lit le fichier en mmap et tient les deux compteurs à 8 Gio. Le reste du modèle reste alors dans le cache de Windows, hors compteurs : d'où le troisième verrou.
+- Le plafond de mémoire résidente au niveau du Job Object demande les droits administrateur (erreur 1314). Il est posé sur le processus lui-même.
+
+Référence sur du vrai texte, `--repack 0`, sans plafond (`build/p0_q4.txt`, 4 questions, 2 400 mots) : 14,23 mots par seconde, pic résident 18,85 Gio, pic réservé 1,44 Gio.
+
+## 18 décembre 2026 — phase 0, suite
+
+### llama.cpp sous le protocole complet à 8 Gio, vrai texte — porte P0.3
+
+Commande : `./p0_protocole.sh 8 600` — résultat dans `build/p0_protocole_8.txt`. llama.cpp b13435 sans recopiage des poids (`use_extra_bufts = false`, l'équivalent de `--repack 0`), 6 threads, 4 questions, 2 400 mots générés.
+
+| Question | Mots par seconde |
+|---|---|
+| français | 8,97 |
+| anglais | 9,34 |
+| code | 7,60 |
+| conversation | 9,48 |
+| **ensemble** | **8,78** |
+
+Relevé pendant l'essai : programme témoin 14,5 Gio verrouillés, llama.cpp 8,00 Gio résidents et 1,44 Gio réservés, 9,8 Gio disponibles sur toute la machine au départ. Pics en fin d'essai : 8,00 Gio résidents, 1,44 Gio réservés, 42,5 millions de défauts de page.
+
+Référence sans plafond, mêmes questions : 14,23 mots par seconde.
+
+**P0.3 (llama.cpp sous 8 Go fait moins de la moitié de la vitesse simulée) : échouée.** Le seuil était 6,6 mots par seconde (moitié de 13,2), ou 5,5 avec le recalcul prudent. llama.cpp fait 8,78. Avec un réglage, il sait déjà faire tourner ce modèle dans 8 Gio, à 62 % de sa vitesse normale.
+
+Réserve : le protocole laisse 1,8 Gio de marge à la machine, dont le cache de Windows peut se servir pour llama.cpp. Sa mémoire effective est donc entre 8 et 9,8 Gio.
+
+Erreur de ma part à corriger : pendant l'essai, j'ai dit que la première question n'était pas finie après plusieurs minutes. C'était faux, l'affichage était simplement retenu jusqu'à la fin.
+
+### llama.cpp sous le protocole complet à 4 Gio, vrai texte
+
+Commande : `./p0_protocole.sh 4 300` — résultat dans `build/p0_protocole_4.txt`. Même réglage qu'à 8 Gio, 4 questions, 1 200 mots générés.
+
+| Question | Mots par seconde |
+|---|---|
+| français | 3,41 |
+| anglais | 3,55 |
+| code | 2,88 |
+| conversation | 3,66 |
+| **ensemble** | **3,35** |
+
+Programme témoin : 18,8 Gio verrouillés, 5,7 Gio disponibles sur la machine au départ. Pics : 4,00 Gio résidents, 1,44 Gio réservés, 140 millions de défauts de page.
+
+### Bilan de llama.cpp selon le budget (vrai texte, `--repack 0`)
+
+| Budget du moteur | llama.cpp mesuré | Notre moteur, calcul |
+|---|---|---|
+| sans limite | 14,2 | — |
+| 8 Gio | 8,8 | 8 à 13 (cache de 4 Go) |
+| 4 Gio

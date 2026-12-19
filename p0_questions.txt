@@ -1,0 +1,59 @@
+fr
+Explique en détail, comme à un lycéen, comment fonctionne un moteur à quatre temps. Décris chaque temps, le rôle des soupapes, de la bougie et du vilebrequin, puis compare avec un moteur diesel.
+=====
+fr
+Rédige un long récit à la première personne : un marin breton rentre au port après trois semaines de pêche et découvre que son village a changé. Soigne les descriptions et les dialogues.
+=====
+fr
+Fais une synthèse argumentée des causes de la Révolution française : situation économique, société d'ordres, idées des Lumières, crise politique de 1788-1789. Termine par ce que les historiens discutent encore.
+=====
+fr
+Je veux préparer un bœuf bourguignon pour huit personnes dimanche. Donne la liste de courses, les étapes minute par minute, les erreurs à éviter et trois accompagnements possibles.
+=====
+fr
+Explique la différence entre la mémoire vive, le cache du processeur et un disque SSD à quelqu'un qui n'a jamais ouvert un ordinateur, avec des comparaisons de la vie courante.
+=====
+en
+Write a detailed essay on how vaccines train the immune system, covering innate and adaptive immunity, memory cells, and why booster doses are sometimes needed.
+=====
+en
+Tell a long short story about a lighthouse keeper who starts receiving letters addressed to someone who lived there a century ago. Include dialogue and a clear ending.
+=====
+en
+Explain the causes and consequences of the 2008 financial crisis for a general audience: subprime mortgages, securitisation, leverage, the bank runs, and the policy response.
+=====
+en
+Give a thorough comparison of nuclear, solar and wind power: cost, land use, intermittency, safety record and waste. Finish with the trade-offs a small country would face.
+=====
+en
+Describe how a compiler turns source code into machine code: lexing, parsing, intermediate representation, optimisation passes and code generation, with a small worked example.
+=====
+code
+Write a complete Rust program that parses a CSV file given on the command line without any external crate, handles quoted fields and escaped quotes, and prints per-column statistics (count, min, max, mean) for numeric columns. Include unit tests.
+=====
+code
+Implement an LRU cache in C with O(1) get and put, using a hash table and a doubly linked list. Provide the header, the implementation, and a test program that checks eviction order.
+=====
+code
+Write a Python module that implements a small HTTP/1.1 server using only the socket module: parse the request line and headers, serve static files from a directory, return correct status codes, and support keep-alive.
+=====
+code
+Write a C function that computes the dot product of two int8 arrays using AVX2 intrinsics, with a scalar fallback for the tail, then explain each intrinsic used and write a test that compares it with a plain loop.
+=====
+code
+Write a TypeScript implementation of a binary min-heap with push, pop, peek and heapify, generic over the element type with a comparator, plus a Dijkstra shortest-path function that uses it.
+=====
+chat
+salut, j'ai un entretien demain pour un poste de dev backend et je stresse. tu peux me poser des questions comme un recruteur puis me donner les réponses attendues ? vas-y, fais-en une dizaine
+=====
+chat
+hey, my laptop fan is loud all the time since last week and the battery dies in two hours. what should I check first? walk me through it step by step, I'm not very technical
+=====
+chat
+j'hésite entre apprendre Rust ou Go pour trouver du travail, je connais déjà Python. donne-moi ton avis franc, les pour et les contre, et un plan concret pour commencer
+=====
+chat
+can you help me plan a week-long trip to Japan in April on a small budget? I like food and hiking, not so much museums. give me a day by day plan and rough costs
+=====
+chat
+mon chat ne mange presque plus depuis deux jours et dort beaucoup. qu'est-ce que ça peut être, qu'est-ce que je peux faire ce soir, et à partir de quand il faut aller chez le véto ?

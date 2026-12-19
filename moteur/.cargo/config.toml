@@ -1,0 +1,3 @@
+# The engine targets the processor it is built on (AVX-512 on the reference machine): let the compiler use it.
+[build]
+rustflags = ["-C", "target-cpu=native"]
