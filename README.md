@@ -50,11 +50,11 @@ Read these before you try it:
 You need Rust (tested with 1.98) on Windows.
 
 ```
-cd moteur
+cd engine
 cargo build --release
 ```
 
-The executable is `moteur/target/release/qk.exe`.
+The executable is `engine/target/release/qk.exe`.
 
 The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others.
 
@@ -109,7 +109,7 @@ The last three settings shorten the first message, which the engine has to read 
 - `agent.title`: OpenCode no longer asks the model for a title for each conversation. That request went before your message.
 - `agent.build.prompt`: instructions of a few lines instead of OpenCode's own, which are 2,000 tokens long. Remove this line to keep OpenCode's: that is the "light" setting of the table.
 
-**The first message.** Time between sending your first message and the start of the answer, measured with OpenCode 1.18.31 and the MTP module, the engine restarted before each run (`./p5_demarrage.sh`):
+**The first message.** Time between sending your first message and the start of the answer, measured with OpenCode 1.18.31 and the MTP module, the engine restarted before each run (`./gates/p5_demarrage.sh`):
 
 | OpenCode setting | First message | Very first launch | Later launches | First change of folder |
 |---|---|---|---|---|
@@ -143,7 +143,7 @@ The project moved in phases. Each phase ended with gates: numeric thresholds wri
 | 4 | MTP (several tokens per pass) | identical text with and without the module; 1.298 times faster when the phase closed, for a threshold of 1.3; 1.32 on the current version |
 | 5 | The product | 4 gates out of 4: tools in the API, OpenCode carries a task through, every earlier gate passes again; then the start-up (reads saved to disk) |
 
-Each frozen version passes a control battery (`./p3_batterie.sh`, `./p5_3.sh`): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
+Each frozen version passes a control battery (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
 
 The numbers at the top of this page are those of version 0.6.1, the code in this repository, which passed the whole battery on December 19, 2026:
 
@@ -159,16 +159,12 @@ The numbers at the top of this page are those of version 0.6.1, the code in this
 
 | Path | Content |
 |---|---|
-| `moteur/` | the `qk` engine, in Rust (`moteur` is French for engine) |
-| `p0_*` | phase 0: llama.cpp measurements, expert-cache simulator, limited-memory protocol |
-| `p1_*` | phase 1: dump of llama.cpp's internal values and gate scripts |
-| `p2_*` | phases 2 and 3: gate scripts (`p2_2.sh` for the outputs, `p2_protocole.sh` for memory and speed under the cap) |
-| `p3_*` | the control battery of a version (`p3_batterie.sh`) |
-| `p5_*` | phase 5: OpenCode test, test under load, saved read against complete read (`p5_garde.py`), time before the first answer (`p5_demarrage.sh`), all gates at once (`p5_3.sh`) |
-| `qk_*.c`, `qkernels.h`, `build.ps1` | first attempts at compute kernels in C (AVX2, AVX-512), before the engine |
+| `engine/` | the `qk` engine, in Rust: the only part you need to build and run it |
+| `gates/` | the scripts that check and measure the engine, one prefix per phase (`p0_` to `p5_`); see [gates/README.md](gates/README.md) |
+| `prototypes/` | first attempts at compute kernels in C (AVX2, AVX-512), written before the engine; see [prototypes/README.md](prototypes/README.md) |
 
-The engine's code, comments and messages are in English. The measurement scripts are my workshop: their names, comments and output are in French, and they expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`.
+The engine's code, comments and messages are in English. The gate scripts are my workshop: their names, comments and output are in French. They are run from the repository root (`./gates/p5_3.sh exact`) and expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The Unicode tables in `moteur/src/unicode_data.rs` are generated from llama.cpp's (MIT, see [THIRD_PARTY.md](THIRD_PARTY.md)).
+MIT, see [LICENSE](LICENSE). The Unicode tables in `engine/src/unicode_data.rs` are generated from llama.cpp's (MIT, see [THIRD_PARTY.md](THIRD_PARTY.md)).

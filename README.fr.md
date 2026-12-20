@@ -49,7 +49,7 @@ Le démarrage, après la version 0.5.0 :
 - le moteur garde sur le disque la lecture du mode d'emploi et des outils d'un agent, et la reprend aux lancements suivants. Avec le réglage d'OpenCode conseillé plus bas, la réponse au premier message commence après 89 s au tout premier lancement, puis après 5 s ;
 - la réponse est la même, au bit près, qu'avec une lecture complète.
 
-Chaque version figée passe une batterie de contrôle (`./p3_batterie.sh`) : calcul identique au bit près, même tirage donc même réponse quels que soient les réglages, vitesse stable sur trois essais, et 8 tâches vérifiables (du code Rust compilé et testé, des questions sur de vrais fichiers) réussies sur 3 tirages.
+Chaque version figée passe une batterie de contrôle (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`) : calcul identique au bit près, même tirage donc même réponse quels que soient les réglages, vitesse stable sur trois essais, et 8 tâches vérifiables (du code Rust compilé et testé, des questions sur de vrais fichiers) réussies sur 3 tirages.
 
 Ce que le moteur ne fait pas : les images, les sorties contraintes (`response_format`), plusieurs requêtes à la fois (elles passent l'une après l'autre), l'outil imposé (`tool_choice` autre que `none` : le modèle décide). Il vise un processeur avec AVX-512 sous Windows ; compilé sur une machine sans AVX-512, il se rabat sur un calcul simple, juste mais lent.
 
@@ -58,11 +58,11 @@ Ce que le moteur ne fait pas : les images, les sorties contraintes (`response_fo
 Il faut Rust (testé avec 1.98), sous Windows, et le fichier du modèle, qui n'est pas dans ce dépôt : les fichiers viennent de `ggml-org/Qwen4-35B-A3B-GGUF` sur Hugging Face (les trois parties `Q4_K_M` et, pour le module MTP, `mtp-Qwen4-35B-A3B-Q4_0.gguf`).
 
 ```
-cd moteur
+cd engine
 cargo build --release
 ```
 
-L'exécutable est `moteur/target/release/qk.exe` (un peu moins de 1 Mo, aucune bibliothèque externe).
+L'exécutable est `engine/target/release/qk.exe` (un peu moins de 1 Mo, aucune bibliothèque externe).
 
 ## S'en servir
 
@@ -115,7 +115,7 @@ Les trois dernières lignes de réglage servent à raccourcir le premier message
 - `agent.title` : OpenCode ne demande plus au modèle un titre pour chaque discussion. Cette demande passait avant ton message.
 - `agent.build.prompt` : un mode d'emploi de quelques lignes à la place de celui d'OpenCode, qui fait 2 000 mots. Enlève cette ligne pour garder celui d'OpenCode : c'est le réglage « léger » du tableau.
 
-**Le premier message.** Temps entre l'envoi de ton premier message et le début de la réponse, mesuré avec OpenCode 1.18.31 et le module MTP, le moteur relancé avant chaque essai (`./p5_demarrage.sh`) :
+**Le premier message.** Temps entre l'envoi de ton premier message et le début de la réponse, mesuré avec OpenCode 1.18.31 et le module MTP, le moteur relancé avant chaque essai (`./gates/p5_demarrage.sh`) :
 
 | Réglage d'OpenCode | Premier message | Tout premier lancement | Lancements suivants | Premier changement de dossier |
 |---|---|---|---|---|
@@ -137,14 +137,10 @@ Autres commandes, pour vérifier et mesurer le moteur : `qk info`, `qk tok`, `qk
 
 | Chemin | Contenu |
 |---|---|
-| `moteur/` | le moteur `qk`, en Rust |
-| `p0_*` | phase 0 : mesures de llama.cpp, simulateur de cache d'experts, protocole de mémoire limitée |
-| `p1_*` | phase 1 : relevé des valeurs internes de llama.cpp et scripts des portes (`p1_1.sh` à `p1_3.sh`, `p1_4_*.py`) |
-| `p2_*` | phases 2 et 3 : scripts des portes (`p2_2.sh` pour les sorties, `p2_protocole.sh` pour la mémoire et la vitesse sous plafond) |
-| `p3_*` | phase 3 : la batterie de contrôle d'une version (`p3_batterie.sh`) |
-| `p5_*` | phase 5 : test avec OpenCode (`p5_opencode.sh`), contrôle du repère de fin de prompt (`p5_repere.py`), test en charge (`p5_charge.sh`, `p5_charge.c`) ; le démarrage : ce qu'OpenCode envoie (`p5_capture.py`, `p5_prefixe.sh`), la lecture gardée contre la lecture complète (`p5_garde.py`), le temps avant la première réponse (`p5_demarrage.sh`) ; toutes les portes d'un coup (`p5_3.sh`) |
-| `qk_*.c`, `qkernels.h`, `build.ps1` | premiers essais de noyaux de calcul en C (AVX2, AVX-512), avant le moteur |
+| `engine/` | le moteur `qk`, en Rust : la seule partie nécessaire pour le compiler et le lancer |
+| `gates/` | les scripts qui vérifient et mesurent le moteur, un préfixe par phase (`p0_` à `p5_`) ; voir [gates/README.md](gates/README.md) |
+| `prototypes/` | premiers essais de noyaux de calcul en C (AVX2, AVX-512), écrits avant le moteur ; voir [prototypes/README.md](prototypes/README.md) |
 
-Les scripts des portes attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ces deux dossiers ne sont pas versionnés.
+Les scripts des portes se lancent depuis la racine du dépôt (`./gates/p5_3.sh exact`) et attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ces deux dossiers ne sont pas versionnés.
 
-Licence MIT, voir [LICENSE](LICENSE). Les tables Unicode de `moteur/src/unicode_data.rs` sont générées à partir de celles de llama.cpp (licence MIT, voir [THIRD_PARTY.md](THIRD_PARTY.md)).
+Licence MIT, voir [LICENSE](LICENSE). Les tables Unicode de `engine/src/unicode_data.rs` sont générées à partir de celles de llama.cpp (licence MIT, voir [THIRD_PARTY.md](THIRD_PARTY.md)).
