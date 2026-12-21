@@ -2,7 +2,7 @@
 
 *[English version](README.md)*
 
-Un moteur d'inférence écrit en Rust, sans aucune dépendance, pour faire tourner **Qwen4-35B-A3B** (fichier GGUF Q4_K_M, 32,9 Go) sur un PC sans carte graphique. But : le faire tenir sous 8 Go de mémoire vive en lisant les experts du modèle directement sur le SSD, et aller plus vite que llama.cpp dans ces conditions.
+Un moteur d'inférence écrit en Rust, sans aucune dépendance, pour faire tourner de grands modèles à mélange d'experts sur un PC sans carte graphique : **NemoChonk Nano 95B** de Mistral (95 milliards de paramètres, fichier GGUF MXFP4 de 53,4 Go, depuis la version 0.7.0) et **Qwen4-35B-A3B** (35 milliards, fichier GGUF Q4_K_M de 32,9 Go). But : le faire tenir sous 8 Go de mémoire vive en lisant les experts du modèle directement sur le SSD, et aller plus vite que llama.cpp dans ces conditions.
 
 Le projet avance par phases. Chaque phase se termine par des portes : des seuils chiffrés, mesurés par une commande rangée dans ce dépôt. La [version anglaise](README.md) est la référence : elle est mise à jour en premier et liste les limites connues.
 
@@ -17,6 +17,8 @@ Le projet avance par phases. Chaque phase se termine par des portes : des seuils
 | 4 | MTP (plusieurs mots par passe) | fermée sur la version 0.4.0 (étiquette `v0.4.0`) : texte identique avec et sans le module ; 13,99 mots/s sous 8 Go contre 10,78 sans, soit 1,298 fois pour un seuil de 1,3 |
 | 5 | Le produit | faite, 4 portes sur 4 (étiquette `v0.5.0`) : outils dans l'API, OpenCode mène une tâche au bout, toutes les portes précédentes repassent ; sous 8 Go et avec 2 cœurs occupés par d'autres programmes, 13,26 mots/s contre 8,59 pour llama.cpp. Puis le démarrage (étiquette `v0.6.0`) : la lecture est gardée sur le disque, le premier message d'OpenCode reçoit sa réponse après 89 s au tout premier lancement et 5 s ensuite ; la version 0.6.1 (ce dépôt, moteur en anglais) a repassé toute la batterie le 19 décembre 2026 : 10,92 mots/s sous 8 Gio, 14,45 avec le module MTP, réponse au premier message d'OpenCode après 74 s puis 4 s |
 | 6 | Publication | ce dépôt |
+| chantier | Idées expérimentales | lecture en avance des experts, copie depuis la conversation, routage vers le cache, réflexion gardée, trois formats d'experts de plus : chacune mesurée, toutes éteintes par défaut (voir la version anglaise) |
+| chantier | NemoChonk Nano 95B | fait (version 0.7.0, étiquette `v0.7.0`, batterie complète repassée le 21 décembre 2026 : Qwen4 à 10,65 mots par seconde sous 8 Gio, 14,12 avec le module MTP) : sous un plafond de 8 Gio, 5,2 mots par seconde et 7,34 Go au plus ; mêmes réponses avec et sans plafond ; même mot préféré que llama.cpp b13526 sur 97,5 % de 3 175 mots ; API, client OpenAI officiel (15 sur 15) et OpenCode. Non fait : le module MTP de ce modèle, et la sauvegarde des lectures sur disque |
 
 Fin de phase 1, mesuré contre llama.cpp b13435 :
 
@@ -78,6 +80,8 @@ Ouvrir l'API locale compatible OpenAI (`http://127.0.0.1:8080/v1`) :
 qk serve <modèle.gguf>
 ```
 
+Pour NemoChonk sous 8 Go : `qk serve <NemoChonk.gguf> --cache 2.5`. Ses niveaux de réflexion sont `low`, `high` et `max`, et son nom dans l'API est `nemochonk-nano-95b-a7b`.
+
 Options communes : `--saved <dossier>|off` (où le serveur garde ses lectures, voir plus bas), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <Go>` pour la mémoire donnée au cache d'experts (4 par défaut ; le moteur occupe environ 3 Go de plus) et `--threads <N>` pour le nombre de fils de calcul (un par cœur par défaut).
 
 Plusieurs mots par passe (phase 4) : `--mtp <module.gguf>` joint le module MTP du modèle (fichier `mtp-…gguf` publié à côté du modèle). Le module propose les mots suivants, le modèle les vérifie dans la même passe et ne garde que ceux qu'il aurait écrits lui-même : le texte est le même que sans le module, au mot près. Réglages : `--ahead <N>` (mots proposés par passe, 2 par défaut ; 0 pour ne rien proposer), `--sure <P>` (ne proposer que si le module est sûr à ce point, 0.7 par défaut), `--shortlist <N>` (le module ne note que ses N meilleurs mots, 256 par défaut ; 0 pour tout le vocabulaire).
@@ -138,9 +142,9 @@ Autres commandes, pour vérifier et mesurer le moteur : `qk info`, `qk tok`, `qk
 | Chemin | Contenu |
 |---|---|
 | `engine/` | le moteur `qk`, en Rust : la seule partie nécessaire pour le compiler et le lancer |
-| `gates/` | les scripts qui vérifient et mesurent le moteur, un préfixe par phase (`p0_` à `p5_`) ; voir [gates/README.md](gates/README.md) |
+| `gates/` | les scripts qui vérifient et mesurent le moteur, un préfixe par phase (`p0_` à `p5_`), `e` pour les idées expérimentales et `n` pour NemoChonk ; voir [gates/README.md](gates/README.md) |
 | `prototypes/` | premiers essais de noyaux de calcul en C (AVX2, AVX-512), écrits avant le moteur ; voir [prototypes/README.md](prototypes/README.md) |
 
-Les scripts des portes se lancent depuis la racine du dépôt (`./gates/p5_3.sh exact`) et attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ces deux dossiers ne sont pas versionnés.
+Les scripts des portes se lancent depuis la racine du dépôt (`./gates/p5_3.sh exact`) et attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ceux de NemoChonk attendent llama.cpp b13526 dans `dl_llamacpp_b13526/` et le modèle dans `dl_nemochonk/`. Ces dossiers ne sont pas versionnés.
 
 Licence MIT, voir [LICENSE](LICENSE). Les tables Unicode de `engine/src/unicode_data.rs` sont générées à partir de celles de llama.cpp (licence MIT, voir [THIRD_PARTY.md](THIRD_PARTY.md)).

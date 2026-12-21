@@ -1,0 +1,92 @@
+edit
+Here is a Rust file. Rename the function `total` to `sum_all` everywhere, add a doc comment above each function, and answer with the whole file, unchanged otherwise.
+
+```rust
+use std::collections::HashMap;
+
+pub struct Ledger {
+    entries: Vec<(String, i64)>,
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        Ledger { entries: Vec::new() }
+    }
+
+    pub fn add(&mut self, account: &str, amount: i64) {
+        self.entries.push((account.to_string(), amount));
+    }
+
+    pub fn total(&self) -> i64 {
+        self.entries.iter().map(|(_, amount)| *amount).sum()
+    }
+
+    pub fn by_account(&self) -> HashMap<String, i64> {
+        let mut out = HashMap::new();
+        for (account, amount) in &self.entries {
+            *out.entry(account.clone()).or_insert(0) += *amount;
+        }
+        out
+    }
+
+    pub fn largest(&self) -> Option<&(String, i64)> {
+        self.entries.iter().max_by_key(|(_, amount)| *amount)
+    }
+}
+
+fn main() {
+    let mut ledger = Ledger::new();
+    ledger.add("rent", -900);
+    ledger.add("salary", 2400);
+    ledger.add("food", -310);
+    println!("total: {}", ledger.total());
+    for (account, amount) in ledger.by_account() {
+        println!("{account}: {amount}");
+    }
+}
+```
+=====
+fix
+Ce script Python a un bug : la moyenne est fausse quand la liste est vide. Corrige uniquement ce bug et renvoie le fichier complet.
+
+```python
+import csv
+import sys
+
+
+def lire_notes(chemin):
+    notes = {}
+    with open(chemin, newline="", encoding="utf-8") as f:
+        for ligne in csv.DictReader(f):
+            nom = ligne["nom"].strip()
+            note = float(ligne["note"].replace(",", "."))
+            notes.setdefault(nom, []).append(note)
+    return notes
+
+
+def moyenne(valeurs):
+    return sum(valeurs) / len(valeurs)
+
+
+def mediane(valeurs):
+    tri = sorted(valeurs)
+    milieu = len(tri) // 2
+    if len(tri) % 2 == 1:
+        return tri[milieu]
+    return (tri[milieu - 1] + tri[milieu]) / 2
+
+
+def rapport(notes):
+    lignes = []
+    for nom in sorted(notes):
+        valeurs = notes[nom]
+        lignes.append(f"{nom:<20} {moyenne(valeurs):6.2f} {mediane(valeurs):6.2f} {len(valeurs):3d}")
+    return "\n".join(lignes)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: notes.py fichier.csv")
+        sys.exit(2)
+    print(rapport(lire_notes(sys.argv[1])))
+```

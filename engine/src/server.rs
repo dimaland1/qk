@@ -1,22 +1,45 @@
 //! The local OpenAI-compatible API: `/v1/chat/completions` (answered in one piece or streamed)
 //! and `/v1/models`. Listens on this machine only, one request at a time.
 
-use crate::dialogue::{render, tokens, tool_specs, write, Message, Settings};
+use crate::dialogue::{tokens, tool_specs, Family, Message, Settings};
 use crate::json::{quote, J};
-use crate::model::{Memory, Model};
 use crate::tok::Tokenizer;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const NAME: &str = "qwen4-35b-a3b";
+/// Option `--keep-reasoning`: a response the client sends back is put back in the conversation
+/// exactly as the model wrote it, reasoning included, instead of as the client rewrote it
+/// (reasoning removed, whitespace trimmed). The conversation then extends what is in memory:
+/// only the new messages are read. Off by default: the model then sees its past responses
+/// without their reasoning, as the chat template presents them.
+pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A response written by this server: its place among the messages, its text and its calls as
+/// sent to the client, and the tokens the model wrote, from the opening of its reasoning on.
+struct Kept {
+    at: usize,
+    content: String,
+    calls: String,
+    body: Vec<u32>,
+}
+
+/// The responses remembered, the latest last (at most `KEPT_MOST`).
+static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+const KEPT_MOST: usize = 2048;
+
+/// The calls of a response in one string, the same for the calls as the model wrote them and as
+/// the client sends them back.
+fn signature<'a>(calls: impl Iterator<Item = (&'a str, &'a J)>) -> String {
+    calls.map(|(name, args)| format!("{name}\u{1}{}\u{2}", args.dump())).collect()
+}
 /// Maximum request size: enough for a very long prompt, no more.
 const MAX_BODY: usize = 16 << 20;
 
-pub fn serve(m: &Model, tok: &Tokenizer, base: &Settings, port: u16) -> io::Result<()> {
+pub fn serve<F: Family>(m: &F, tok: &Tokenizer, base: &Settings, port: u16) -> io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("qk listening on http://127.0.0.1:{port}/v1 (model '{NAME}', Ctrl+C to stop)");
-    let mut mem = Memory::default();
+    eprintln!("qk listening on http://127.0.0.1:{port}/v1 (model '{}', Ctrl+C to stop)", F::NAME);
+    let mut mem = F::Mem::default();
     for (n, stream) in listener.incoming().enumerate() {
         let Ok(mut s) = stream else { continue };
         if let Err(e) = handle(&mut s, m, tok, base, &mut mem, n) {
@@ -35,7 +58,7 @@ fn fail(s: &mut TcpStream, status: &str, msg: &str) -> io::Result<()> {
     send(s, status, &format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}", quote(msg)))
 }
 
-fn handle(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mut Memory, n: usize) -> io::Result<()> {
+fn handle<F: Family>(s: &mut TcpStream, m: &F, tok: &Tokenizer, base: &Settings, mem: &mut F::Mem, n: usize) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     // The header up to the blank line, then the body whose size Content-Length announces.
     let mut buf = Vec::new();
@@ -74,7 +97,7 @@ fn handle(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &
 
     match (method, path.trim_end_matches('/')) {
         ("GET", "/v1/models" | "/models") => {
-            send(s, "200 OK", &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{NAME}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qk\"}}]}}"))
+            send(s, "200 OK", &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qk\"}}]}}", F::NAME))
         }
         ("GET", "" | "/health" | "/v1") => send(s, "200 OK", "{\"status\":\"ok\"}"),
         ("POST", "/v1/chat/completions" | "/chat/completions") => match J::parse(&body) {
@@ -85,11 +108,11 @@ fn handle(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &
     }
 }
 
-/// The tool calls written by the model, in its chat template's format:
+/// The tool calls written by Qwen4, in its chat template's format:
 /// `<tool_call>\n<function=name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>`.
 /// Returns, for each complete call, the function name and its arguments as JSON. A value is a
 /// string if the tool declares that parameter as a string, or if it is not valid JSON.
-fn parse_calls(text: &str, tools: &[J]) -> Vec<(String, String)> {
+pub(crate) fn parse_calls(text: &str, tools: &[J]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(p) = rest.find("<function=") {
@@ -132,7 +155,7 @@ fn held_back(text: &str, marks: &[&str]) -> usize {
     marks.iter().map(|mark| one(mark)).max().unwrap_or(0)
 }
 
-fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mut Memory, req: &J, n: usize) -> io::Result<()> {
+fn chat<F: Family>(s: &mut TcpStream, m: &F, tok: &Tokenizer, base: &Settings, mem: &mut F::Mem, req: &J, n: usize) -> io::Result<()> {
     let mut messages = Vec::new();
     for msg in req.get("messages").arr() {
         match Message::of(msg) {
@@ -142,6 +165,14 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
     }
     if messages.is_empty() {
         return fail(s, "400 Bad Request", "'messages' needs at least one message");
+    }
+    let keep = KEEP.load(std::sync::atomic::Ordering::Relaxed);
+    if keep {
+        let kept = KEPT.lock().unwrap();
+        for (i, msg) in messages.iter_mut().enumerate().filter(|(_, msg)| msg.role == "assistant") {
+            let calls = signature(msg.calls.iter().map(|c| (c.name.as_str(), &c.args)));
+            msg.raw = kept.iter().rev().find(|k| k.at == i && k.content == msg.content.trim() && k.calls == calls).map(|k| k.body.clone());
+        }
     }
     // "tool_choice: none": the tools are not shown to the model. Other choices (a forced
     // tool) are not enforced: the model decides.
@@ -184,15 +215,17 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
     let stops: Vec<&str> = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
     let mut marks = stops.clone();
     if !tools.is_empty() {
-        marks.push("<tool_call>");
+        marks.push(F::CALL);
     }
     let mut stopped = false;
     let stream = req.get("stream") == &J::Bool(true);
     let usage_wanted = req.get("stream_options").get("include_usage") == &J::Bool(true);
-    let model = quote(req.get("model").str().unwrap_or(NAME));
+    let model = quote(req.get("model").str().unwrap_or(F::NAME));
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let prompt = tokens(tok, &render(&messages, &tools, &r.effort));
-    eprintln!("request {n}: received, {} messages, {} tools, {} prompt tokens", messages.len(), tools.len(), prompt.len());
+    let prompt = tokens(tok, &F::render(&messages, &tools, &r.effort));
+    let back = messages.iter().filter(|msg| msg.raw.is_some()).count();
+    let back = if back > 0 { format!(", {back} past responses put back as the model wrote them") } else { String::new() };
+    eprintln!("request {n}: received, {} messages, {} tools, {} prompt tokens{back}", messages.len(), tools.len(), prompt.len());
 
     // One chunk of a streamed response: `delta` is the content of the "delta" object.
     let event = |delta: &str, finish: &str| {
@@ -207,7 +240,7 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
     // start of a tool call or of a stop sequence); `calls`: everything after the first
     // "<tool_call>".
     let (mut content, mut reasoning, mut held, mut calls) = (String::new(), String::new(), String::new(), String::new());
-    let report = write(m, tok, mem, &prompt, &mut r, |text, thinking| {
+    let report = m.write(tok, mem, &prompt, &mut r, |text, thinking| {
         if text.is_empty() {
             // reading a long prompt: an SSE comment, which clients ignore, keeps the connection open
             return !stream || s.write_all(b": reading the prompt\n\n").and_then(|_| s.flush()).is_ok();
@@ -221,7 +254,7 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
             return true;
         }
         held.push_str(text);
-        let call_at = if tools.is_empty() { None } else { held.find("<tool_call>") };
+        let call_at = if tools.is_empty() { None } else { held.find(F::CALL) };
         let stop_at = stops.iter().filter_map(|stop| held.find(stop)).min();
         match (stop_at, call_at) {
             (Some(p), call) if call.is_none_or(|c| p < c) => {
@@ -238,7 +271,7 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
         sent && !stopped
     })?;
     // Complete calls: the response ends with them. Otherwise this text is part of the response.
-    let found = parse_calls(&calls, &tools);
+    let found = F::parse_calls(&calls, &tools);
     let tail = if found.is_empty() { held + &calls } else { held };
     content.push_str(&tail);
     let finish = if !found.is_empty() { "tool_calls" } else if stopped { "stop" } else { report.finish };
@@ -246,6 +279,20 @@ fn chat(s: &mut TcpStream, m: &Model, tok: &Tokenizer, base: &Settings, mem: &mu
         format!("{{\"index\":{i},\"id\":\"call_{n}_{i}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", quote(name), quote(args))
     };
     let call_list = found.iter().enumerate().map(|(i, c)| call(i, c)).collect::<Vec<_>>().join(",");
+    // The response is remembered as the model wrote it, if it ended by itself and is whole in memory.
+    if let (true, true, false, Some(open)) = (keep, report.ended, stopped, F::opening(tok, &prompt)) {
+        let all = F::read(mem);
+        if let Some(written) = all.get(prompt.len()..).filter(|_| all.starts_with(&prompt)) {
+            let args: Vec<J> = found.iter().map(|(_, args)| J::parse(args).unwrap_or(J::Null)).collect();
+            let calls = signature(found.iter().zip(&args).map(|((name, _), args)| (name.as_str(), args)));
+            let text = if found.is_empty() { content.trim() } else { content.trim_end().trim() };
+            let mut kept = KEPT.lock().unwrap();
+            if kept.len() >= KEPT_MOST {
+                kept.remove(0);
+            }
+            kept.push(Kept { at: messages.len(), content: text.to_string(), calls, body: [&prompt[open..], written].concat() });
+        }
+    }
     eprintln!(
         "request {n}: {} prompt tokens, {} read in {:.1} s (fingerprint {:016x}); {} tokens written in {:.1} s ({:.2} tokens/s)",
         report.prompt,

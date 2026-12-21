@@ -4,8 +4,9 @@
 //! otherwise the cache would hold the model in memory in our place, outside our
 //! counters. Only `BlockReader` touches the system.
 
-use crate::calc::{Mat, Q4K};
-use crate::gguf::{Gguf, Tensor};
+use crate::calc::{Mat, PackedMat};
+use crate::kernels::{q4k_scales, Packed};
+use crate::gguf::{Gguf, Tensor, Val};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,11 @@ impl Buf {
         Buf { raw, at, len }
     }
 
+    /// An empty buffer, to stand in for one that is away.
+    pub fn none() -> Buf {
+        Buf { raw: Vec::new(), at: 0, len: 0 }
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.raw[self.at..self.at + self.len]
     }
@@ -52,11 +58,12 @@ pub struct BlockReader {
 }
 
 impl BlockReader {
-    pub fn open(paths: &[PathBuf]) -> io::Result<BlockReader> {
+    /// `lanes`: number of reads in flight at once.
+    pub fn open(paths: &[PathBuf], lanes: usize) -> io::Result<BlockReader> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         let open = |p: &PathBuf| std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(p);
-        let lanes = (0..LANES).map(|_| Ok(Mutex::new(paths.iter().map(open).collect::<io::Result<_>>()?))).collect::<io::Result<_>>()?;
+        let lanes = (0..lanes).map(|_| Ok(Mutex::new(paths.iter().map(open).collect::<io::Result<_>>()?))).collect::<io::Result<_>>()?;
         Ok(BlockReader { lanes, next: AtomicUsize::new(0) })
     }
 
@@ -64,7 +71,7 @@ impl BlockReader {
     /// sector). Returns the number of bytes read: fewer than requested only at end of file.
     pub fn read(&self, file: usize, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::windows::fs::FileExt;
-        let lane = self.lanes[self.next.fetch_add(1, Ordering::Relaxed) % LANES].lock().unwrap();
+        let lane = self.lanes[self.next.fetch_add(1, Ordering::Relaxed) % self.lanes.len()].lock().unwrap();
         let mut done = 0;
         while done < buf.len() {
             let n = lane[file].seek_read(&mut buf[done..], offset + done as u64)?;
@@ -90,36 +97,66 @@ pub struct Piece<'a> {
     into: Mutex<&'a mut [u8]>,
 }
 
-/// The three matrices of an expert, in the order the computation uses them.
+/// Where an expert matrix is in the file, widened to whole sectors: `span` bytes to read at
+/// `offset`, of which the first `need` must have been read.
+#[derive(Clone, Copy, Default)]
+pub struct Span {
+    file: usize,
+    offset: u64,
+    span: usize,
+    need: usize,
+}
+
+impl Span {
+    /// Reads the matrix into its buffer.
+    pub fn read(&self, disk: &BlockReader, buf: &mut Buf) -> io::Result<()> {
+        if self.span > 0 && disk.read(self.file, self.offset, &mut buf.bytes_mut()[..self.span])? < self.need {
+            return Err(bad("unexpected end of file"));
+        }
+        Ok(())
+    }
+}
+
+/// The three matrices of an expert, in the order the computation uses them. A model whose
+/// experts have no gate (NemoChonk) leaves the first one empty.
 const EXPERT_PARTS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
 
-/// An expert as it is in the file (Q4_K, 4.5 bits per weight): this is the form the cache
-/// keeps it in. Each matrix is read as a single block, widened to whole
+/// An expert as it is in the file (usually Q4_K, 4.5 bits per weight): this is the form the
+/// cache keeps it in. Each matrix is read as a single block, widened to whole
 /// sectors; `skew` is the position of its first byte in the buffer.
 pub struct Expert {
     parts: [Buf; 3],
     skew: [usize; 3],
     len: [usize; 3],
     cols: [usize; 3],
-    /// True: Q4_0 format (the MTP module's experts) instead of Q4_K. Same size.
-    plain: bool,
+    /// The format of each matrix: a file may mix them from one layer or one matrix to the next.
+    kind: [Packed; 3],
 }
 
 impl Expert {
-    /// `bytes`: size of one matrix in the file.
-    pub fn new(bytes: usize) -> Expert {
-        let span = bytes.next_multiple_of(SECTOR) + SECTOR;
-        Expert { parts: [Buf::new(span), Buf::new(span), Buf::new(span)], skew: [0; 3], len: [0; 3], cols: [0; 3], plain: false }
+    /// `bytes`: the largest size each of the three matrices has in the file.
+    pub fn new(bytes: [usize; 3]) -> Expert {
+        let buf = |i: usize| Buf::new(bytes[i].next_multiple_of(SECTOR) + SECTOR);
+        Expert { parts: [buf(0), buf(1), buf(2)], skew: [0; 3], len: [0; 3], cols: [0; 3], kind: [Packed::Q4K; 3] }
     }
 
-    /// Memory taken by an expert in the cache, for a matrix of `bytes` bytes.
-    pub fn footprint(bytes: usize) -> usize {
-        3 * (bytes.next_multiple_of(SECTOR) + 2 * SECTOR)
+    /// Memory taken by an expert in the cache, for matrices of at most `bytes` bytes.
+    pub fn footprint(bytes: [usize; 3]) -> usize {
+        bytes.iter().filter(|&&b| b > 0).map(|b| b.next_multiple_of(SECTOR) + 2 * SECTOR).sum()
+    }
+
+    /// Lends the buffer of matrix `i`, to be read elsewhere (`Span::read`), and takes it back.
+    pub fn lend(&mut self, i: usize) -> Buf {
+        std::mem::replace(&mut self.parts[i], Buf::none())
+    }
+
+    pub fn take_back(&mut self, i: usize, buf: Buf) {
+        self.parts[i] = buf;
     }
 
     /// Matrix `i`: 0 and 1 for the two input projections, 2 for the output projection.
-    pub fn part(&self, i: usize) -> Q4K<'_> {
-        Q4K { cols: self.cols[i], raw: &self.parts[i].bytes()[self.skew[i]..self.skew[i] + self.len[i]], plain: self.plain }
+    pub fn part(&self, i: usize) -> PackedMat<'_> {
+        PackedMat { cols: self.cols[i], raw: &self.parts[i].bytes()[self.skew[i]..self.skew[i] + self.len[i]], kind: self.kind[i] }
     }
 }
 
@@ -128,7 +165,7 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 /// Non-linear table of the IQ4_NL format (ggml-common.h, `kvalues_iq4nl`).
-const IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+pub const IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// IEEE 16-bit float → 32-bit.
 pub fn f16(bits: u16) -> f32 {
@@ -195,6 +232,20 @@ pub fn decode(kind: &str, raw: &[u8], out: &mut [f32]) -> io::Result<()> {
                 }
             }
         }
+        // 256 weights (`block_q5_K`): see `MatMul::q5k`. weight = d × sc × q − dmin × mn.
+        "Q5_K" => {
+            for (o, b) in out.chunks_exact_mut(256).zip(raw.chunks_exact(176)) {
+                let (d, dmin) = (half(b), half(&b[2..]));
+                let (sc, mn) = q4k_scales(&b[4..16]);
+                for (j, sub) in o.chunks_exact_mut(32).enumerate() {
+                    let (scale, offset) = (d * (sc >> (8 * j) & 0xFF) as f32, dmin * (mn >> (8 * j) & 0xFF) as f32);
+                    for (i, x) in sub.iter_mut().enumerate() {
+                        let q = (b[48 + j / 2 * 32 + i] >> (j % 2 * 4) & 0xF) + ((b[16 + i] >> j & 1) << 4);
+                        *x = scale * q as f32 - offset;
+                    }
+                }
+            }
+        }
         _ => return Err(bad(format!("format {kind}: decoding not written yet"))),
     }
     Ok(())
@@ -209,10 +260,18 @@ impl WeightStore {
     /// `side`: the MTP module's file, if it must be attached.
     pub fn open(first: &Path, side: Option<&Path>) -> io::Result<WeightStore> {
         let mut g = Gguf::open(first)?;
+        // A file may carry its own MTP layer after the trunk (one more block). Reading it from
+        // there is not written yet: it is left out, and the module's file, if given, takes its place.
+        let own = g.meta.get("qwen4exp.nextn_predict_layers").and_then(Val::as_u64).unwrap_or(0);
+        if own > 0 {
+            let blocks = g.u64("qwen4exp.block_count")?;
+            let left_out: Vec<String> = (blocks.saturating_sub(own)..blocks).map(|l| format!("blk.{l}.")).collect();
+            g.tensors.retain(|t| !left_out.iter().any(|prefix| t.name.starts_with(prefix)));
+        }
         if let Some(side) = side {
             g.attach(side)?;
         }
-        let disk = BlockReader::open(&g.files)?;
+        let disk = BlockReader::open(&g.files, LANES)?;
         Ok(WeightStore { g, disk })
     }
 
@@ -274,36 +333,66 @@ impl WeightStore {
         Ok(m)
     }
 
-    /// Size in the file of one expert matrix (they are all the same).
-    pub fn expert_bytes(&self) -> io::Result<usize> {
-        let t = self.tensor(&format!("blk.0.{}.weight", EXPERT_PARTS[0]))?;
-        Ok((t.bytes() / t.dims[2]) as usize)
+    /// The largest size in the file of each of the three matrices of an expert: their format,
+    /// hence their size, may change from one layer to the next.
+    pub fn expert_bytes(&self) -> io::Result<[usize; 3]> {
+        let mut most = [0usize; 3];
+        for (i, what) in EXPERT_PARTS.iter().enumerate() {
+            let tail = format!(".{what}.weight");
+            for t in self.g.tensors.iter().filter(|t| t.name.ends_with(&tail) && t.dims.len() == 3) {
+                most[i] = most[i].max((t.bytes() / t.dims[2]) as usize);
+            }
+            if most[i] == 0 && i > 0 {
+                return Err(bad(format!("missing tensor: blk.0.{what}.weight")));
+            }
+        }
+        Ok(most)
     }
 
-    /// Prepares the read of the three matrices of expert `e` in layer `il`, each taken
-    /// as one block from a tensor [inputs × outputs × experts]: adds to `plan` the chunks to
-    /// read (`fetch`). Each matrix is split into `EXPERT_SPLIT` chunks, read at the same time.
-    pub fn expert<'a>(&self, il: usize, e: usize, into: &'a mut Expert, plan: &mut Vec<Piece<'a>>) -> io::Result<()> {
-        let Expert { parts, skew, len, cols, plain } = into;
-        for (i, (what, buf)) in EXPERT_PARTS.iter().zip(parts).enumerate() {
-            let t = self.tensor(&format!("blk.{il}.{what}.weight"))?;
-            if !matches!(t.kind.name, "Q4_K" | "Q4_0") || t.dims.len() != 3 || e as u64 >= t.dims[2] {
-                return Err(bad(format!("{}: Q4_K or Q4_0 experts expected", t.name)));
+    /// Other file handles on the same files, for reads that must not hold up those of `fetch`.
+    pub fn reader(&self, lanes: usize) -> io::Result<BlockReader> {
+        BlockReader::open(&self.g.files, lanes)
+    }
+
+    /// Where the three matrices of expert `e` in layer `il` are, each taken as one block from a
+    /// tensor [inputs × outputs × experts]. Sets up `into` to receive them.
+    pub fn expert_spans(&self, il: usize, e: usize, into: &mut Expert) -> io::Result<[Span; 3]> {
+        let mut spans = [Span::default(); 3];
+        for (i, what) in EXPERT_PARTS.iter().enumerate() {
+            let name = format!("blk.{il}.{what}.weight");
+            if i == 0 && !self.g.tensors.iter().any(|t| t.name == name) {
+                (into.skew[i], into.len[i], into.cols[i]) = (0, 0, 0);
+                continue; // experts without a gate
             }
-            *plain = t.kind.name == "Q4_0";
+            let t = self.tensor(&name)?;
+            let kind = Packed::of(t.kind.name).filter(|_| t.dims.len() == 3 && (e as u64) < t.dims[2]);
+            let Some(kind) = kind else {
+                return Err(bad(format!("{}: experts in {} are not written yet (Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_0 and MXFP4 are)", t.name, t.kind.name)));
+            };
+            into.kind[i] = kind;
             let per = t.bytes() / t.dims[2];
             let offset = t.offset + e as u64 * per;
-            skew[i] = (offset % SECTOR as u64) as usize;
-            len[i] = per as usize;
-            cols[i] = t.dims[0] as usize;
-            let span = (skew[i] + len[i]).next_multiple_of(SECTOR);
-            let step = span.div_ceil(EXPERT_SPLIT).next_multiple_of(SECTOR);
+            into.skew[i] = (offset % SECTOR as u64) as usize;
+            into.len[i] = per as usize;
+            into.cols[i] = t.dims[0] as usize;
             // The last sector may extend past the end of the file: only the bytes of the matrix count.
-            let (start, mut wanted) = (offset - skew[i] as u64, skew[i] + len[i]);
-            for (k, piece) in buf.bytes_mut()[..span].chunks_mut(step).enumerate() {
+            let need = into.skew[i] + into.len[i];
+            spans[i] = Span { file: t.file, offset: offset - into.skew[i] as u64, span: need.next_multiple_of(SECTOR), need };
+        }
+        Ok(spans)
+    }
+
+    /// Prepares the read of the three matrices of expert `e` in layer `il`: adds to `plan` the
+    /// chunks to read (`fetch`). Each matrix is split into `EXPERT_SPLIT` chunks, read at the same time.
+    pub fn expert<'a>(&self, il: usize, e: usize, into: &'a mut Expert, plan: &mut Vec<Piece<'a>>) -> io::Result<()> {
+        let spans = self.expert_spans(il, e, into)?;
+        for (s, buf) in spans.iter().zip(&mut into.parts).filter(|(s, _)| s.span > 0) {
+            let step = s.span.div_ceil(EXPERT_SPLIT).next_multiple_of(SECTOR);
+            let mut wanted = s.need;
+            for (k, piece) in buf.bytes_mut()[..s.span].chunks_mut(step).enumerate() {
                 let need = piece.len().min(wanted);
                 wanted -= need;
-                plan.push(Piece { file: t.file, offset: start + (k * step) as u64, need, into: Mutex::new(piece) });
+                plan.push(Piece { file: s.file, offset: s.offset + (k * step) as u64, need, into: Mutex::new(piece) });
             }
         }
         Ok(())

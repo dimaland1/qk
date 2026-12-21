@@ -5,7 +5,7 @@
 //! weights, then does the product in integers. We reproduce those roundings here, otherwise the
 //! results do not match — and that is also what the fast kernels will do.
 
-use crate::kernels::{kernel, PACK, Q4K_BLOCK, SLOT};
+use crate::kernels::{kernel, Packed, PACK, Q4K_BLOCK, SLOT};
 use crate::weights::f16;
 use std::collections::BTreeMap;
 use std::io;
@@ -73,15 +73,14 @@ enum Weights {
     Q8 { d: Vec<u16>, q: Vec<i8> },
 }
 
-/// A Q4_K matrix (the experts' format) read as is from the file: per block of 256
-/// weights, 144 bytes. Two 16-bit scales `d` and `dmin`; for each of the 8 sub-blocks of
-/// 32 weights, a 6-bit multiplier `sc` and a 6-bit offset `mn`, packed into 12 bytes; then
-/// each weight `q` on 4 bits. weight = d × sc × q − dmin × mn.
-pub struct Q4K<'a> {
+/// An expert matrix read as is from the file, in one of the formats of `Packed`. The usual
+/// one, Q4_K: per block of 256 weights, 144 bytes. Two 16-bit scales `d` and `dmin`; for each
+/// of the 8 sub-blocks of 32 weights, a 6-bit multiplier `sc` and a 6-bit offset `mn`, packed
+/// into 12 bytes; then each weight `q` on 4 bits. weight = d × sc × q − dmin × mn.
+pub struct PackedMat<'a> {
     pub cols: usize,
     pub raw: &'a [u8],
-    /// True: the matrix is Q4_0 (MTP module), same size per block of 256 weights.
-    pub plain: bool,
+    pub kind: Packed,
 }
 
 /// Activations rounded to Q8_K (`quantize_row_q8_K`), ready for a Q4_K product: per
@@ -116,6 +115,27 @@ impl Q8K {
     }
 }
 
+/// Activations rounded to Q8_0 (`quantize_row_q8_0` on this processor), ready for a product with
+/// Q8_0 or MXFP4 weights: per block of 32, a scale (kept on 16 bits by llama.cpp, hence rounded
+/// to that precision) and 32 integers.
+pub struct Q80 {
+    pub d: Vec<f32>,
+    pub q: Vec<i8>,
+}
+
+impl Q80 {
+    pub fn of(v: &[f32]) -> Q80 {
+        let (mut d, mut q) = (Vec::with_capacity(v.len() / 32), Vec::with_capacity(v.len()));
+        for b in v.chunks_exact(32) {
+            let max = b.iter().fold(0f32, |m, a| m.max(a.abs()));
+            let id = if max != 0.0 { 127.0 / max } else { 0.0 };
+            d.push(f16(to_f16(max / 127.0)));
+            q.extend(b.iter().map(|&a| (a * id).round_ties_even() as i8));
+        }
+        Q80 { d, q }
+    }
+}
+
 /// Bytes that `touch` covers in one step.
 const TOUCH_STEP: usize = 2 << 20;
 
@@ -130,30 +150,42 @@ fn skim<T: Sync>(w: &[T], part: usize, parts: usize, read: impl Fn(&T) -> u64 + 
     });
 }
 
-impl Q4K<'_> {
+impl PackedMat<'_> {
     pub fn rows(&self) -> usize {
-        self.raw.len() / Q4K_BLOCK * 256 / self.cols
+        self.raw.len() / self.kind.block() * 256 / self.cols
     }
 
     /// Outputs `from..to` of the product by already-rounded activations.
     pub fn mul(&self, x: &Q8K, from: usize, to: usize) -> Vec<f32> {
-        let per_row = self.cols / 256 * Q4K_BLOCK;
+        let per_row = self.cols / 256 * self.kind.block();
         let mut out = vec![0f32; to - from];
         let raw = &self.raw[from * per_row..to * per_row];
-        if self.plain {
-            kernel().q40(raw, &x.q, &x.sums, &x.d, &mut out);
-        } else {
-            kernel().q4k(raw, &x.q, &x.sums, &x.d, &mut out);
+        match self.kind {
+            Packed::Q4K => kernel().q4k(raw, &x.q, &x.sums, &x.d, &mut out),
+            Packed::Q40 => kernel().q40(raw, &x.q, &x.sums, &x.d, &mut out),
+            Packed::Q5K => kernel().q5k(raw, &x.q, &x.sums, &x.d, &mut out),
+            Packed::Q6K => kernel().q6k(raw, &x.q, &x.sums, &x.d, &mut out),
+            Packed::Iq4Xs => kernel().iq4xs(raw, &x.q, &x.sums, &x.d, &mut out),
+            Packed::Mxfp4 => panic!("MXFP4 weights take Q8_0 activations (mul_q80)"),
         }
+        out
+    }
+
+    /// Outputs `from..to` of the product of MXFP4 weights by activations rounded to Q8_0.
+    pub fn mul_q80(&self, x: &Q80, from: usize, to: usize) -> Vec<f32> {
+        assert!(self.kind == Packed::Mxfp4, "mul_q80: MXFP4 weights expected");
+        let per_row = self.cols / 256 * self.kind.block();
+        let mut out = vec![0f32; to - from];
+        kernel().mxfp4(&self.raw[from * per_row..to * per_row], &x.q, &x.d, &mut out);
         out
     }
 
     /// `mul` for several activation vectors: the outputs of each, end to end.
     pub fn mul_many(&self, xs: &[&Q8K], from: usize, to: usize) -> Vec<f32> {
-        let per_row = self.cols / 256 * Q4K_BLOCK;
-        if self.plain {
+        if self.kind != Packed::Q4K {
             return xs.iter().flat_map(|x| self.mul(x, from, to)).collect();
         }
+        let per_row = self.cols / 256 * Q4K_BLOCK;
         let mut out = vec![0f32; (to - from) * xs.len()];
         let all: Vec<(&[i8], &[i16], &[f32])> = xs.iter().map(|x| (&x.q[..], &x.sums[..], &x.d[..])).collect();
         kernel().q4k_many(&self.raw[from * per_row..to * per_row], &all, &mut out);
@@ -195,7 +227,7 @@ pub fn round_f16(x: f32) -> f32 {
 }
 
 /// 32-bit float → "bf16" (the high 16 bits) → 32 bits, like `ggml_compute_fp32_to_bf16`.
-fn round_bf16(x: f32) -> f32 {
+pub fn round_bf16(x: f32) -> f32 {
     let b = x.to_bits();
     if b & 0x7FFF_FFFF > 0x7F80_0000 {
         return x;
@@ -359,15 +391,7 @@ impl Mat {
             Weights::Float(_) => Act::F(v.iter().map(|&a| a as f64).collect()),
             Weights::Bf16(_) => Act::F(v.iter().map(|&a| round_bf16(a) as f64).collect()),
             Weights::Q8 { .. } => {
-                // Q8_0, like `quantize_row_q8_0` on this processor.
-                let mut d = Vec::with_capacity(v.len() / 32);
-                let mut q = Vec::with_capacity(v.len());
-                for b in v.chunks_exact(32) {
-                    let max = b.iter().fold(0f32, |m, a| m.max(a.abs()));
-                    let id = if max != 0.0 { 127.0 / max } else { 0.0 };
-                    d.push(f16(to_f16(max / 127.0)));
-                    q.extend(b.iter().map(|&a| (a * id).round_ties_even() as i8));
-                }
+                let Q80 { d, q } = Q80::of(v);
                 let up = q.iter().map(|&v| v as u8 ^ 0x80).collect();
                 Act::Q8 { d, q, up }
             }

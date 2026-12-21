@@ -22,6 +22,9 @@ pub struct Message {
     pub calls: Vec<Call>,
     /// For a tool result: the call it answers.
     pub call_id: Option<String>,
+    /// For a past assistant response the engine remembers (`--keep-reasoning`): the tokens the
+    /// model wrote, from `<think>` on. They take the place of the text sent back by the client.
+    pub raw: Option<Vec<u32>>,
 }
 
 /// A tool call: its name and its arguments (a JSON object, or `Null` for no arguments).
@@ -29,6 +32,8 @@ pub struct Call {
     pub id: Option<String>,
     pub name: String,
     pub args: J,
+    /// The arguments as the client wrote them, when it sent them as text.
+    pub text: Option<String>,
 }
 
 impl Message {
@@ -46,6 +51,7 @@ impl Message {
         let mut calls = Vec::new();
         for call in msg.get("tool_calls").arr() {
             let f = if call.has("function") { call.get("function") } else { call };
+            let text = f.get("arguments").str().filter(|s| !s.trim().is_empty()).map(String::from);
             let args = match f.get("arguments") {
                 J::Str(s) if s.trim().is_empty() => J::Null,
                 J::Str(s) => J::parse(s).map_err(|e| format!("unreadable tool call arguments: {e}"))?,
@@ -54,9 +60,9 @@ impl Message {
             if !matches!(args, J::Null | J::Obj(_)) {
                 return Err("tool call arguments must be an object".into());
             }
-            calls.push(Call { id: call.get("id").str().map(String::from), name: f.get("name").str().unwrap_or("").into(), args });
+            calls.push(Call { id: call.get("id").str().map(String::from), name: f.get("name").str().unwrap_or("").into(), args, text });
         }
-        Ok(Message { role: role.into(), content: text_of(msg.get("content"))?, reasoning: text_of(reasoning)?, calls, call_id: msg.get("tool_call_id").str().map(String::from) })
+        Ok(Message { role: role.into(), content: text_of(msg.get("content"))?, reasoning: text_of(reasoning)?, calls, call_id: msg.get("tool_call_id").str().map(String::from), raw: None })
     }
 }
 
@@ -117,10 +123,71 @@ fn ordered(messages: &[Message]) -> Vec<&Message> {
     out
 }
 
+/// What the chat, the API and the `template` command need from a family of models (Qwen4,
+/// NemoChonk): its chat template, the form of its tool calls, and how it writes a response.
+pub trait Family {
+    /// What the family keeps of a conversation already read.
+    type Mem: Default;
+    /// The name `/v1/models` gives.
+    const NAME: &'static str;
+    /// In the text the model writes, what opens a tool call.
+    const CALL: &'static str;
+    /// The reasoning efforts its chat template knows (`--reasoning`).
+    const EFFORTS: &'static [&'static str];
+    /// True if its reads are saved to disk (`saved`).
+    const SAVES: bool;
+    fn gguf(&self) -> &Gguf;
+    /// The chat template: the conversation as the model reads it, up to the opening of the response.
+    fn render(messages: &[Message], tools: &[J], effort: &str) -> Vec<Part>;
+    /// The complete tool calls in `text`: for each, the function name and its arguments as JSON.
+    fn parse_calls(text: &str, tools: &[J]) -> Vec<(String, String)>;
+    /// Writes the continuation of `prompt` (see `write`).
+    fn write(&self, tok: &Tokenizer, mem: &mut Self::Mem, prompt: &[u32], r: &mut Settings, emit: impl FnMut(&str, bool) -> bool) -> io::Result<Report>;
+    /// The tokens in memory: the text read, then the text written.
+    fn read(mem: &Self::Mem) -> &[u32];
+    /// Where, in a prompt, the response begins as the model's memory holds it (`--keep-reasoning`).
+    fn opening(tok: &Tokenizer, prompt: &[u32]) -> Option<usize>;
+}
+
+impl Family for Model {
+    type Mem = Memory;
+    const NAME: &'static str = "qwen4-35b-a3b";
+    const CALL: &'static str = "<tool_call>";
+    const EFFORTS: &'static [&'static str] = &["off", "low", "high", "xhigh"];
+    const SAVES: bool = true;
+
+    fn gguf(&self) -> &Gguf {
+        &self.store.g
+    }
+
+    fn render(messages: &[Message], tools: &[J], effort: &str) -> Vec<Part> {
+        render(messages, tools, effort)
+    }
+
+    fn parse_calls(text: &str, tools: &[J]) -> Vec<(String, String)> {
+        crate::server::parse_calls(text, tools)
+    }
+
+    fn write(&self, tok: &Tokenizer, mem: &mut Memory, prompt: &[u32], r: &mut Settings, emit: impl FnMut(&str, bool) -> bool) -> io::Result<Report> {
+        write(self, tok, mem, prompt, r, emit)
+    }
+
+    fn read(mem: &Memory) -> &[u32] {
+        &mem.tokens
+    }
+
+    /// The chat template opens the reasoning itself: the response begins at the last `<think>`.
+    fn opening(tok: &Tokenizer, prompt: &[u32]) -> Option<usize> {
+        tok.id("<think>").and_then(|id| prompt.iter().rposition(|&t| t == id))
+    }
+}
+
 /// A part of the text presented to the model: a special token (`<|im_start|>`...) or plain text.
 pub enum Part {
     Ctl(&'static str),
     Txt(String),
+    /// Tokens given as they are: a past response, exactly as the model wrote it.
+    Raw(Vec<u32>),
 }
 
 /// The Qwen4 chat template (`tokenizer.chat_template` of the file), written by hand for text
@@ -143,6 +210,7 @@ pub fn render(messages: &[Message], tools: &[J], effort: &str) -> Vec<Part> {
         let role = if m.role == "developer" { "system" } else { m.role.as_str() };
         out.push(Ctl("<|im_start|>"));
         match role {
+            "assistant" if m.raw.is_some() => out.extend([Txt("assistant\n".into()), Part::Raw(m.raw.clone().unwrap_or_default())]),
             "assistant" => {
                 // a past response: its reasoning (if any), then its text
                 out.extend([Txt("assistant\n".into()), Ctl("<think>"), Txt(m.reasoning.trim().into()), Ctl("</think>"), Txt(m.content.trim().into())]);
@@ -186,6 +254,11 @@ pub fn tokens(tok: &Tokenizer, parts: &[Part]) -> Vec<u32> {
                 }
                 None => text.push_str(name),
             },
+            Part::Raw(ids) => {
+                out.extend(tok.encode(text.as_bytes(), false));
+                text.clear();
+                out.extend(ids);
+            }
         }
     }
     out.extend(tok.encode(text.as_bytes(), false));
@@ -215,6 +288,45 @@ pub struct Settings {
 /// `--sure` is kept in thousandths.
 pub static AHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 pub static SURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(700);
+
+/// Copying from the conversation (option `--lookup`): when the tokens being written already
+/// appear earlier in the conversation, followed by something, that something is proposed and
+/// the model checks it in the same pass, exactly as it checks the MTP module's drafts. This is
+/// the most tokens proposed in a pass (0: no copying).
+pub static LOOKUP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A copy is proposed only if at least this many tokens match, the one being written included:
+/// the first number without the MTP module, the second with it (the module's own drafts are
+/// right four times out of five: a copy takes their place only when it is a surer bet).
+const COPY_KEY: [usize; 2] = [3, 8];
+
+/// The tokens that followed, earlier in `known`, the tokens it ends with plus `first` (the token
+/// chosen but not read yet): at most `most` of them, from the place where the longest run
+/// matches (the latest of them if several do); empty if no run is `key` long.
+fn copy(known: &[u32], first: u32, most: usize, key: usize) -> Vec<u32> {
+    let n = known.len();
+    let (mut best, mut at) = (0, 0);
+    for p in (0..n).rev().filter(|&p| known[p] == first) {
+        let mut run = 1;
+        while run < 32 && run <= p && known[p - run] == known[n - run] {
+            run += 1;
+        }
+        if run > best {
+            (best, at) = (run, p + 1);
+        }
+        if best == 32 {
+            break;
+        }
+    }
+    let mut out: Vec<u32> = Vec::new();
+    if best >= key {
+        // the continuation may run into the tokens being written: a text that repeats itself
+        for i in at..at + most {
+            out.push(if i < n { known[i] } else if i == n { first } else { out[i - n - 1] });
+        }
+    }
+    out
+}
 
 /// The MTP module settings currently in effect.
 pub fn mtp() -> (usize, f32) {
@@ -310,10 +422,15 @@ pub struct Report {
     pub write_s: f64,
     /// What the expert cache saw go through during generation.
     pub cache: Stats,
+    /// True if the model ended its response itself (its end token), not the limit or the client.
+    pub ended: bool,
     /// MTP module: passes of the main model, tokens drafted, correct drafts.
     pub passes: usize,
     pub tried: usize,
     pub right: usize,
+    /// Copying from the conversation: tokens proposed, and those the model would have written itself.
+    pub copied: usize,
+    pub copied_right: usize,
 }
 
 /// Number of prompt tokens that go through a layer together: enough to be fast, few enough
@@ -343,6 +460,9 @@ fn cuts(tok: &Tokenizer, prompt: &[u32], from: usize, fork: usize) -> Vec<usize>
 /// piece of text as soon as it is complete and returns false to stop (client gone). While a
 /// long prompt is being read, it receives an empty text after each chunk read: a keep-alive to
 /// pass on to the client, and a chance to stop if the client has gone.
+///
+/// With `--lookup`, a pass may also read tokens copied from the conversation (`copy`); the model
+/// checks them the same way, so the text is the same with or without.
 ///
 /// `mem` keeps what has been read: if the new prompt extends the old one, only the rest is read.
 /// A marker is left at the end of each prompt: when the client sends the previous response back
@@ -415,7 +535,7 @@ pub fn write(
     let ends = [tok.id("<|im_end|>"), tok.id("<|endoftext|>"), g_eos(m)];
     let think_end = tok.id("</think>");
     let mut thinking = r.effort != "off";
-    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, passes: 0, tried: 0, right: 0 };
+    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, ended: false, passes: 0, tried: 0, right: 0, copied: 0, copied_right: 0 };
     if gone {
         report.finish = "stop";
         return Ok(report);
@@ -446,6 +566,10 @@ pub fn write(
     };
     let start = Instant::now();
     let ahead = if m.mtp.is_some() { r.ahead } else { 0 };
+    // Copying: two tokens proposed at first, twice as many after each copy that was right to the
+    // end, two again after one that was not.
+    let lookup = LOOKUP.load(std::sync::atomic::Ordering::Relaxed);
+    let mut reach = 2;
     // The token `id` is chosen but not yet read. Each pass reads it, followed by the tokens the
     // MTP module drafts; the main model then says, token by token, whether it would have chosen
     // the same ones. Sampling happens in the same order as when writing one token per pass: the
@@ -454,11 +578,19 @@ pub fn write(
     while let Some(first) = id.take() {
         if ends.contains(&Some(first)) {
             report.finish = "stop";
+            report.ended = true;
             break;
         }
         report.written += 1;
         let mut batch = vec![first];
-        if ahead > 0 && report.written < r.max {
+        if lookup > 0 && report.written < r.max {
+            // a copy that was right to the end goes on, whatever the length of the match
+            let key = if reach > 2 { COPY_KEY[0] } else { COPY_KEY[(ahead > 0) as usize] };
+            let draft = copy(&mem.tokens, first, reach.min(lookup).min(r.max - report.written), key);
+            batch.extend(draft.iter().take_while(|&&t| !ends.contains(&Some(t))));
+        }
+        let copied = batch.len() > 1;
+        if !copied && ahead > 0 && report.written < r.max {
             // the drafts are sampled with the random numbers the main model will use
             let mut dice = r.clone();
             let mut res = timed(|| "writing: module, block".into(), || m.draft(mem, first))?;
@@ -493,8 +625,14 @@ pub fn write(
                 break;
             }
         }
-        report.tried += batch.len() - 1;
-        report.right += kept - 1;
+        if copied {
+            report.copied += batch.len() - 1;
+            report.copied_right += kept - 1;
+            reach = if kept == batch.len() { (2 * reach).min(lookup.max(2)) } else { 2 };
+        } else {
+            report.tried += batch.len() - 1;
+            report.right += kept - 1;
+        }
         report.passes += 1;
         timed(|| "writing: rewind".into(), || m.keep(mem, kept))?;
         if !on {
@@ -503,12 +641,7 @@ pub fn write(
     }
     report.write_s = start.elapsed().as_secs_f64();
     let after = m.cache_stats().1;
-    report.cache = Stats {
-        hits: after.hits - before.hits,
-        misses: after.misses - before.misses,
-        disk_s: after.disk_s - before.disk_s,
-        wait_s: after.wait_s - before.wait_s,
-    };
+    report.cache = after - before;
     Ok(report)
 }
 

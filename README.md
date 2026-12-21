@@ -2,7 +2,10 @@
 
 *[Version française](README.fr.md)*
 
-An inference engine written from scratch in Rust, with no dependency at all, that runs **Qwen4-35B-A3B** (a 35-billion-parameter model, 32.9 GB as a Q4_K_M GGUF file) on a PC **without a graphics card, in under 8 GB of RAM**.
+An inference engine written from scratch in Rust, with no dependency at all, that runs large mixture-of-experts models on a PC **without a graphics card, in under 8 GB of RAM**:
+
+- **NemoChonk Nano 95B** from Mistral: 95 billion parameters, a 53.4 GB GGUF file (MXFP4), since version 0.7.0;
+- **Qwen4-35B-A3B**: 35 billion parameters, a 32.9 GB GGUF file (Q4_K_M).
 
 It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
 
@@ -10,28 +13,48 @@ This is a learning project. Every number below was measured on one machine, by a
 
 ## Numbers
 
-Machine: Ryzen 5 7600 (6 cores, AVX-512), 32 GB of DDR5-6000, NVMe SSD (Crucial P3 Plus), Windows 11. Same model file for both engines, 4 questions, 600 tokens written per question. llama.cpp is build b13435, driven through its library, without the MTP module.
+Machine: Ryzen 5 7600 (6 cores, AVX-512), 32 GB of DDR5-6000, NVMe SSD (Crucial P3 Plus), Windows 11. 4 questions, 600 tokens written per question.
+
+### NemoChonk Nano 95B
+
+**Under an 8 GiB memory cap** (hard limit on the process, and the rest of the machine's memory locked by another program so the file cache cannot help), with a 2.5 GB expert cache:
+
+| | qk |
+|---|---|
+| Writing, tokens per second | **5.2** (5.19 to 5.20 over three runs) |
+| Peak memory | 7.34 GB |
+| Reading the prompt, tokens per second | 28 to 31 |
+
+- The file is 53.4 GB: 47.9 GB of experts (14,336 of them, 3.3 MB each) and a 5.4 GB trunk. On 28 of its 40 layers the model uses 10 experts out of 512 for each token. qk keeps the trunk and 2.5 GB of experts in memory, finds there 52 % of the experts a token asks for, and reads the others from the SSD: 135 experts, 452 MB per token. A token costs 187 ms, 67 of them spent waiting for the SSD.
+- The answers do not depend on memory: same text, token for token, with and without the cap, and whatever the number of threads, the cache size and the kernel.
+- With 4 GB more cache (no cap): 6.6 tokens per second, on a shorter measurement (150 tokens per question).
+- Checked against llama.cpp b13526 on the same file: every operation of the 40 layers under the threshold on a forced read; over 3,175 tokens, same top token 97.5 % of the time (llama.cpp's AVX-512 path against its own AVX2 path: 97.4 %), perplexity within 0.09 %.
+- The official OpenAI client passes 15 checks out of 15, and OpenCode carries an agent task through with this model.
+
+### Qwen4-35B-A3B
+
+Same model file for both engines. llama.cpp is build b13435, driven through its library, without the MTP module.
 
 **Under an 8 GiB memory cap** (hard limit on the process, and the rest of the machine's memory locked by another program so the file cache cannot help):
 
 | | qk | llama.cpp |
 |---|---|---|
-| Writing, tokens per second | **10.9** | 8.8 |
-| Writing, with the model's MTP module | **14.4** | not measured |
+| Writing, tokens per second | **10.7** | 8.8 |
+| Writing, with the model's MTP module | **14.1** | not measured |
 | Peak memory | 7.1 GB (7.4 with the module) | |
 
 **Without a memory limit**, llama.cpp is the faster of the two:
 
 | | qk | llama.cpp |
 |---|---|---|
-| Writing, tokens per second | 13.0 | **14.2** |
-| Reading the prompt, tokens per second | 41 | **65.9** |
+| Writing, tokens per second | 12.7 | **14.2** |
+| Reading the prompt, tokens per second | 40 | **65.9** |
 
 The rest:
 
 - qk's outputs match llama.cpp's: every operation of the 40 layers within 0.026 %, same experts chosen; over 3,267 tokens it picks the same token as llama.cpp 93.5 % of the time, which is exactly how often llama.cpp agrees with itself from one run to the next (this model amplifies rounding).
 - With the MTP module the text is identical, token for token, to the text without it: the module only proposes, the model checks.
-- A single executable of about 1 MB, no external library, about 6,600 lines of Rust plus generated Unicode tables.
+- A single executable of about 1.4 MB, no external library, about 9,500 lines of Rust plus generated Unicode tables.
 - The official OpenAI client talks to it unmodified, and OpenCode carries agent tasks through (read files, write files, run commands).
 
 ## Limits
@@ -39,9 +62,10 @@ The rest:
 Read these before you try it:
 
 - **Windows only**, and the fast kernels need **AVX-512 with VNNI** (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without AVX-512 it falls back on a simple computation, correct but slow.
-- **One model**: Qwen4-35B-A3B, Q4_K_M. It is not a general GGUF runner.
-- **Reading a prompt is slow**: 35 to 41 tokens per second, against 66 for llama.cpp. An agent's first message (thousands of tokens of instructions and tools) therefore waits: 74 s with the OpenCode setting recommended below, more than 6 minutes without it. The engine saves that read to disk, so it is paid once (see below).
-- **In an agent loop, the engine reads its own previous answer again** when the client sends it back without its reasoning. After writing a 3,000-token file, the next step waits about 95 s before it starts. Not fixed yet.
+- **Two models**: Qwen4-35B-A3B (Q4_K_M) and NemoChonk Nano 95B (MXFP4). It is not a general GGUF runner. For Qwen4, experts may also be in Q5_K, Q6_K or IQ4_XS, which is what the Unsloth quantization of the same model mixes (`gates/e5_formats.sh`); these three formats and MXFP4 have an AVX-512 kernel only, a processor without it falls back to the reference computation.
+- **Reading a prompt is slow**: 35 to 40 tokens per second for Qwen4, against 66 for llama.cpp, and 28 to 31 for NemoChonk. An agent's first message (thousands of tokens of instructions and tools) therefore waits: for Qwen4, 76 s with the OpenCode setting recommended below, more than 6 minutes without it. For Qwen4 the engine saves that read to disk, so it is paid once (see below).
+- **NemoChonk is behind Qwen4 on three points**: its reads are not saved to disk yet, so OpenCode's own first message (10,222 tokens) waits 334 s after every engine start; its MTP module is not supported (3.5 GB, it would not fit under 8 GB with the rest); and its chat template has no "reasoning off" (`low` is the lowest level). Its memory also grows with the conversation: 7.9 GB at 10,500 tokens with the 2.5 GB cache.
+- **In an agent loop, the engine reads its own previous answer again** when the client sends it back without its reasoning. After writing a 3,000-token file, the next step waits about 95 s before it starts. The `--keep-reasoning` option below avoids it, at the price of a conversation that keeps the reasoning.
 - Three speed thresholds I had set myself were not reached (they are listed with the others below).
 - One request at a time. No images, no constrained outputs (`response_format`), no forced tool (`tool_choice` other than `none`: the model decides).
 
@@ -56,7 +80,7 @@ cargo build --release
 
 The executable is `engine/target/release/qk.exe`.
 
-The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others.
+The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others. NemoChonk is one file, `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, published by ggml-org on Hugging Face.
 
 ## Use
 
@@ -74,7 +98,17 @@ qk serve <model.gguf>
 
 Common options: `--saved <dir>|off` (where the server keeps its saved reads, see below), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <GB>` for the memory given to the expert cache (4 by default; the engine takes about 3 GB more) and `--threads <N>` for the number of compute threads (one per core by default).
 
+NemoChonk under 8 GB: `qk serve <NemoChonk.gguf> --cache 2.5`. Its reasoning levels are `low`, `high` and `max`, and its name in the API is `nemochonk-nano-95b-a7b`. The options of the next four paragraphs and the saved reads are for Qwen4, except `--keep-reasoning`, which works with both.
+
 Several tokens per pass: `--mtp <module.gguf>` joins the model's MTP module. The module proposes the next tokens, the model checks them in the same pass and keeps only those it would have written itself. Settings: `--ahead <N>` (tokens proposed per pass, 2 by default; 0 to propose none), `--sure <P>` (propose only when the module is at least this sure, 0.7 by default), `--shortlist <N>` (the module scores only its N best tokens, 256 by default; 0 for the whole vocabulary).
+
+Reading ahead: `--lookahead <N>` guesses, for each layer, the N experts the next layer will most likely ask for and reads them from the SSD while the current layer computes (6 is the measured optimum; 0, the default, reads nothing ahead). A guess only changes what is in memory when the layer arrives: the answers stay the same, token for token.
+
+Copying from the conversation: `--lookup <N>` proposes up to N tokens per pass when the text being written already appears earlier in the conversation (a file being rewritten, a name repeated), and the model checks them in the same pass. The answers stay the same, token for token. Measured on two files to edit: 9.76 → 11.37 tokens/s without the MTP module, no gain with it (8 is a good setting; 0, the default, copies nothing).
+
+Routing toward the cache (changes the answers): `--prefer-cached <B>` raises by B the router's score of the experts already in memory, so fewer experts are read from the SSD. Under 4 GiB: 8.34 tokens/s without, 9.93 with 0.25, 11.24 with 0.5; measured cost on a 3,267-token text: perplexity +2.1 % and +4.3 %. Off by default (0).
+
+Keeping the reasoning: with `--keep-reasoning`, when an agent sends the conversation back, the server puts each of its own past responses back exactly as the model wrote it, reasoning included, instead of the form the agent sends (reasoning removed). The conversation then extends what is already in memory and only the new messages are read. With OpenCode, after the model wrote a 60-line file: 1,382 tokens re-read in 33.8 s without the option, 28 tokens in 1.3 s with it. The model then sees the reasoning of its earlier turns, which the usual chat template removes, and the conversation grows by that much. Off by default.
 
 ### Tools and OpenCode
 
@@ -113,11 +147,11 @@ The last three settings shorten the first message, which the engine has to read 
 
 | OpenCode setting | First message | Very first launch | Later launches | First change of folder |
 |---|---|---|---|---|
-| recommended (short) | 3,426 tokens | 74 s | 4 s | 12 s |
+| recommended (short) | 3,430 tokens | 76 s | 4 s | 12 s |
 | light | 5,181 tokens | 2 min 41 | 5 s | 34 s |
 | none (only the provider) | 12,369 tokens | 6 min 43 | 11 s | 3 min 19 |
 
-The first row was measured on version 0.6.1, the other two on version 0.6.0.
+The first row was measured on version 0.7.0, the other two on version 0.6.0.
 
 The very first launch reads all the instructions and tools, at the engine's reading speed. After that the engine does not read them again, even after a restart: **it saves its read to disk**.
 
@@ -140,30 +174,51 @@ The project moved in phases. Each phase ended with gates: numeric thresholds wri
 | 1 | A correct engine | 4 gates out of 4: tokenizer, every operation against llama.cpp, same text, OpenAI API |
 | 2 | Under 8 GB | 3 gates out of 3: 7.1 GB at most, outputs bit-identical to phase 1, 21 ms of SSD wait per token |
 | 3 | Speed | 2 gates out of 5: faster than llama.cpp under 8 GB, but my three speed thresholds were not reached (11.2 tokens/s under the cap; llama.cpp's speed without a cap, for writing and for reading) |
-| 4 | MTP (several tokens per pass) | identical text with and without the module; 1.298 times faster when the phase closed, for a threshold of 1.3; 1.32 on the current version |
+| 4 | MTP (several tokens per pass) | identical text with and without the module; 1.298 times faster when the phase closed, for a threshold of 1.3; 1.33 on the current version |
 | 5 | The product | 4 gates out of 4: tools in the API, OpenCode carries a task through, every earlier gate passes again; then the start-up (reads saved to disk) |
 
-Each frozen version passes a control battery (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
+Two worksites followed, with their own gates:
 
-The numbers at the top of this page are those of version 0.6.1, the code in this repository, which passed the whole battery on December 19, 2026:
+| Worksite | Purpose | Result |
+|---|---|---|
+| Experimental ideas (`e` files) | reading ahead, copying from the conversation, routing toward the cache, keeping the reasoning, three more expert formats | each one measured (see the options above); all are off by default |
+| NemoChonk (`n` files) | a 95-billion-parameter model under 8 GB | 6 gates: tokenizer (1,227 texts split identically), MXFP4 kernels (0 difference with the simple computation), agreement with llama.cpp b13526, the 8 GiB protocol, chat, API and OpenCode, and the control battery. One item of the plan was left out: the model's MTP module |
+
+Each frozen version passes a control battery (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`, and `./gates/n6_batterie.sh` for NemoChonk): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
+
+The numbers at the top of this page are those of version 0.7.0, the code in this repository, which passed the whole battery on December 21, 2026.
+
+Qwen4-35B-A3B:
 
 - tokenizer: 1,208 texts split identically out of 1,208;
 - every operation against llama.cpp: under the threshold; same top token as llama.cpp on 93.48 % of 3,267 positions (llama.cpp against itself: 93.48 %);
 - chat template: 52 renderings identical out of 52; official OpenAI client: 15 checks out of 15;
 - outputs bit-identical to phase 1; same answer under 7 different settings; 24 checkable tasks right out of 24;
 - saved read against complete read: same memory, same answer;
-- under the 8 GiB cap: 10.92 tokens/s over three runs (10.84 to 10.97), 7.07 GB at most; with the MTP module 14.45 tokens/s, 7.38 GB at most, 20 ms of SSD wait per token, same answers as without the module;
-- without a memory limit: 13.04 tokens/s when writing, 3,267 tokens read in 79 s.
+- under the 8 GiB cap: 10.65 tokens/s over three runs (10.63 to 10.68), 7.07 GB at most; with the MTP module 14.12 tokens/s, 7.38 GB at most, 20 ms of SSD wait per token, same answers as without the module;
+- without a memory limit: 12.70 tokens/s when writing, 3,267 tokens read in 81 s;
+- OpenCode's first message with the recommended setting: 76 s at the very first launch, 4 s afterwards.
+
+These speeds are about 2.5 % under those of version 0.6.1, measured two days earlier (10.92, 14.45 and 13.04 tokens/s). The answers are the same, token for token. I have not found the cause; a web browser was open during the 0.7.0 runs.
+
+NemoChonk Nano 95B (`./gates/n6_batterie.sh`):
+
+- MXFP4 and the other kernels against the simple computation: 10,243,476 results compared, 0 different;
+- every operation against llama.cpp b13526: under the threshold; same top token on 97.54 % of 3,175 positions; perplexity 4.6543 against 4.6503;
+- same answer under 8 different settings (threads, cache size, kernel);
+- under the 8 GiB cap: 5.20 tokens/s over three runs (5.19 to 5.20), 7.34 GB at most, same outputs at the three runs;
+- 24 checkable tasks right out of 24;
+- chat template: 42 renderings identical out of 42; official OpenAI client: 15 checks out of 15; OpenCode task carried through (these three were run on December 20, on the same engine code).
 
 ## What is in the repository
 
 | Path | Content |
 |---|---|
 | `engine/` | the `qk` engine, in Rust: the only part you need to build and run it |
-| `gates/` | the scripts that check and measure the engine, one prefix per phase (`p0_` to `p5_`); see [gates/README.md](gates/README.md) |
+| `gates/` | the scripts that check and measure the engine, one prefix per phase (`p0_` to `p5_`), `e` for the experimental ideas and `n` for NemoChonk; see [gates/README.md](gates/README.md) |
 | `prototypes/` | first attempts at compute kernels in C (AVX2, AVX-512), written before the engine; see [prototypes/README.md](prototypes/README.md) |
 
-The engine's code, comments and messages are in English. The gate scripts are my workshop: their names, comments and output are in French. They are run from the repository root (`./gates/p5_3.sh exact`) and expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`.
+The engine's code, comments and messages are in English. The gate scripts are my workshop: their names, comments and output are in French. They are run from the repository root (`./gates/p5_3.sh exact`) and expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`; the NemoChonk gates expect llama.cpp b13526 in `dl_llamacpp_b13526/` and the model in `dl_nemochonk/`.
 
 ## License
 

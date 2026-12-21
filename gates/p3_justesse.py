@@ -9,13 +9,18 @@ tromper ou inventer. Ce script compte les réussites :
 
 Usage : python gates/p3_justesse.py [tirages par tâche = 3] [port = 8089]
 Le détail de chaque réponse va dans build/p3_justesse.txt.
+
+Pour un autre modèle : QK_MODELE=<fichier.gguf>, QK_OPTIONS="<options de qk>" et QK_SUFFIXE=<suffixe
+des fichiers de sortie> dans l'environnement (c'est ce que fait gates/n6_batterie.sh).
 """
 import http.client, json, os, re, socket, subprocess, sys, time
 
 TIRAGES = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8089
 SEUIL = 20 / 24
-MODELE = "dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+MODELE = os.environ.get("QK_MODELE", "dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+OPTIONS = os.environ.get("QK_OPTIONS", "").split()
+SUFFIXE = os.environ.get("QK_SUFFIXE", "")
 QK = os.path.abspath("engine/target/release/qk.exe")
 DOSSIER = "build/justesse"
 
@@ -107,9 +112,9 @@ def main():
     with socket.socket() as s:
         if s.connect_ex(("127.0.0.1", PORT)) == 0:
             sys.exit(f"le port {PORT} est déjà pris : arrêter ce qui l'occupe ou choisir un autre port")
-    journal = open("build/p3_justesse_serveur.txt", "w", encoding="utf-8")
-    serveur = subprocess.Popen([QK, "serve", MODELE, "--port", str(PORT)], stdout=journal, stderr=journal)
-    detail = open("build/p3_justesse.txt", "w", encoding="utf-8")
+    journal = open(f"build/p3_justesse_serveur{SUFFIXE}.txt", "w", encoding="utf-8")
+    serveur = subprocess.Popen([QK, *OPTIONS, "serve", MODELE, "--port", str(PORT)], stdout=journal, stderr=journal)
+    detail = open(f"build/p3_justesse{SUFFIXE}.txt", "w", encoding="utf-8")
     try:
         for _ in range(240):
             with socket.socket() as s:

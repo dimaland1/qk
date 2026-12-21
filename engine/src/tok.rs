@@ -1,9 +1,9 @@
-//! Tokenization of text into vocabulary tokens, faithful to llama.cpp b13435
-//! for Qwen4: BPE vocabulary of type "gpt2", pre-tokenization "qwen4".
+//! Tokenization of text into vocabulary tokens, faithful to llama.cpp (b13435 for Qwen4,
+//! b13526 for NemoChonk): BPE vocabulary of type "gpt2", pre-tokenization "qwen4" or "tekken-num3".
 //!
 //! Four steps, in llama.cpp's order:
 //! 1. isolate the special tokens (`<|im_start|>`…) that appear verbatim in the text;
-//! 2. pre-tokenize each remaining piece with the `split_qwen` automaton;
+//! 2. pre-tokenize each remaining piece with the `split_qwen` or `split_tekken` automaton;
 //! 3. rewrite each byte as a visible character (GPT-2 convention);
 //! 4. merge the characters pairwise according to merge rank.
 //!
@@ -175,6 +175,108 @@ fn split_qwen(cpts: &[u32]) -> Vec<usize> {
     out
 }
 
+/// Mistral's "tekken-num3" pre-tokenization. Returns the length, in code points, of each piece.
+///
+/// Original expression, the alternatives tried in this order at each position:
+/// `[^\r\n\p{L}\p{N}]?U*W+|[^\r\n\p{L}\p{N}]?U+W*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// where `U` is a letter or an accent other than a to z, and `W` one other than A to Z: only
+/// the ASCII letters have a case. Numbers are cut in groups of 3 digits from the right.
+fn split_tekken(cpts: &[u32]) -> Vec<usize> {
+    const CR: u32 = '\r' as u32;
+    const LF: u32 = '\n' as u32;
+    let fl: Vec<u16> = cpts.iter().map(|&c| flags(c)).collect();
+    let end = cpts.len();
+    let cpt_at = |p: usize| if p < end { cpts[p] } else { u32::MAX };
+    let fl_at = |p: usize| if p < end { fl[p] } else { 0 };
+    let word = |p: usize| fl_at(p) & (LETTER | ACCENT) != 0;
+    let upper = |p: usize| word(p) && !(b'a' as u32..=b'z' as u32).contains(&cpts[p]);
+    let lower = |p: usize| word(p) && !(b'A' as u32..=b'Z' as u32).contains(&cpts[p]);
+    // `U*W+` from `s`: the longest run of U that still leaves a W behind it, then all the W.
+    let mixed = |s: usize| -> Option<usize> {
+        let mut u = s;
+        while upper(u) {
+            u += 1;
+        }
+        (s..=u).rev().find(|&k| lower(k)).map(|mut k| {
+            while lower(k) {
+                k += 1;
+            }
+            k
+        })
+    };
+    // `U+W*` from `s`.
+    let capitals = |s: usize| -> Option<usize> {
+        let mut k = s;
+        while upper(k) {
+            k += 1;
+        }
+        (k > s).then(|| {
+            while lower(k) {
+                k += 1;
+            }
+            k
+        })
+    };
+
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < end {
+        let start = pos;
+        let (cpt, f) = (cpts[pos], fl[pos]);
+        'rule: {
+            // a word, after an optional character that is neither a letter, a digit nor a line ending
+            let prefix = !(cpt == CR || cpt == LF || f & (LETTER | NUMBER) != 0);
+            let found = [prefix.then(|| mixed(pos + 1)).flatten(), mixed(pos), prefix.then(|| capitals(pos + 1)).flatten(), capitals(pos)];
+            if let Some(to) = found.into_iter().flatten().next() {
+                pos = to;
+                break 'rule;
+            }
+            // digits: what is left once the rest of the number is cut in threes
+            if f & NUMBER != 0 {
+                let mut run = 1;
+                while fl_at(pos + run) & NUMBER != 0 {
+                    run += 1;
+                }
+                pos += if run % 3 == 0 { 3 } else { run % 3 };
+                break 'rule;
+            }
+            // an optional space, then punctuation, then line endings and slashes
+            let other = |p: usize| p < end && fl[p] & (SPACE | LETTER | NUMBER) == 0;
+            let from = pos + (cpt == ' ' as u32 && other(pos + 1)) as usize;
+            if other(from) {
+                pos = from;
+                while other(pos) {
+                    pos += 1;
+                }
+                while cpt_at(pos) == CR || cpt_at(pos) == LF || cpt_at(pos) == '/' as u32 {
+                    pos += 1;
+                }
+                break 'rule;
+            }
+            // whitespace
+            let mut n = 0;
+            let mut after_newline = 0;
+            while fl_at(pos + n) & SPACE != 0 {
+                if cpts[pos + n] == CR || cpts[pos + n] == LF {
+                    after_newline = pos + n + 1;
+                }
+                n += 1;
+            }
+            if after_newline > 0 {
+                pos = after_newline; // whitespace up to the last line ending
+            } else if n > 1 && pos + n < end {
+                pos += n - 1; // the last space stays attached to the next word
+            } else if n > 0 {
+                pos += n;
+            } else {
+                pos += 1; // nothing matches: a single character
+            }
+        }
+        out.push(pos - start);
+    }
+    out
+}
+
 pub struct Tokenizer {
     /// Text of each vocabulary token, in GPT-2 spelling (one character per byte).
     pub tokens: Vec<Box<[u8]>>,
@@ -187,6 +289,8 @@ pub struct Tokenizer {
     byte_cpt: [u32; 256],
     /// True for control tokens (`<|im_end|>`…): they are not displayed.
     control: Vec<bool>,
+    /// True: Mistral's pre-tokenization ("tekken-num3") instead of Qwen4's.
+    tekken: bool,
 }
 
 enum Frag {
@@ -204,10 +308,14 @@ struct Sym {
 impl Tokenizer {
     pub fn load(g: &Gguf) -> io::Result<Tokenizer> {
         // Frozen scope: only one vocabulary type is supported.
-        if g.str("tokenizer.ggml.model")? != "gpt2" || g.str("tokenizer.ggml.pre")? != "qwen4" {
-            return Err(bad("unsupported vocabulary (expected: gpt2 / qwen4)"));
+        let pre = g.str("tokenizer.ggml.pre")?;
+        if g.str("tokenizer.ggml.model")? != "gpt2" || !matches!(pre, "qwen4" | "tekken-num3") {
+            return Err(bad("unsupported vocabulary (expected: gpt2 with qwen4 or tekken-num3)"));
         }
-        if matches!(g.meta.get("tokenizer.ggml.add_bos_token"), Some(Val::B(true))) {
+        let tekken = pre == "tekken-num3";
+        let wants_bos = matches!(g.meta.get("tokenizer.ggml.add_bos_token"), Some(Val::B(true)));
+        // Mistral's chat template writes the opening token itself: nothing is added here
+        if wants_bos && !tekken {
             return Err(bad("automatic BOS token not supported"));
         }
         let text = |v: &Val| v.as_str().map(|s| s.as_bytes().into()).ok_or_else(|| bad("vocabulary: string expected"));
@@ -250,7 +358,7 @@ impl Tokenizer {
                 extra += 1;
             }
         }
-        Ok(Tokenizer { tokens, ids, ranks, special, byte_cpt, control })
+        Ok(Tokenizer { tokens, ids, ranks, special, byte_cpt, control, tekken })
     }
 
     /// Id of a token written exactly like this in the vocabulary (for special tokens).
@@ -328,7 +436,7 @@ impl Tokenizer {
         let cpts = decode(text);
         let (mut word, mut utf8, mut key) = (Vec::new(), Vec::new(), Vec::new());
         let mut start = 0;
-        for len in split_qwen(&cpts) {
+        for len in if self.tekken { split_tekken(&cpts) } else { split_qwen(&cpts) } {
             // Rewriting of the word: each byte becomes a visible character.
             utf8.clear();
             word.clear();
@@ -353,7 +461,7 @@ impl Tokenizer {
 
     /// BPE merges of a word, in rank order.
     fn bpe(&self, word: &[u8], key: &mut Vec<u8>, out: &mut Vec<u32>) {
-        // Qwen4: a whole word present in the vocabulary is taken as is.
+        // Qwen4 and NemoChonk: a whole word present in the vocabulary is taken as is.
         if let Some(&id) = self.ids.get(word) {
             out.push(id);
             return;

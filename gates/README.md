@@ -19,6 +19,7 @@ They expect, at the repository root:
 - `dl_qwen4/`: the model (`Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf`);
 - `dl_mtp/`: the MTP module (`mtp-Qwen4-35B-A3B-Q4_0.gguf`);
 - `dl_llamacpp/`: llama.cpp b13435, binaries in `bin/` and sources in `src_b13435/`;
+- for the NemoChonk gates: `dl_nemochonk/` (the model, `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`) and `dl_llamacpp_b13526/` (llama.cpp b13526, binaries in `bin/` and sources in `src/`);
 - `gcc`, `g++` and Python 3 on the path.
 
 Their results go to `build/`.
@@ -54,6 +55,14 @@ Their results go to `build/`.
 | 5 | `p5_garde.py` | a read resumed from disk against a complete read |
 | 5 | `p5_repere.py` | the end-of-prompt checkpoint against a complete read |
 | 5 | `p5_charge.sh`, `p5_charge.c` | speed while other programs keep the processor busy |
+| experimental | `e3_copie.txt` | two files to edit, for the `--lookup` option (copying from the conversation) |
+| experimental | `e4_opencode.sh`, `e4_raisonnement.py` | the `--keep-reasoning` option: what OpenCode makes the engine read again after a file is written, without and with it |
+| experimental | `e5_formats.sh` | gate P1.3 again on a file whose experts are in Q5_K, Q6_K and IQ4_XS |
+| NemoChonk | `n1_mots.sh`, `n1_textes.py` | gate N1: Mistral's tokenizer against llama.cpp's |
+| NemoChonk | `n3_accord.sh` | gate N3: every operation, and the same top token as llama.cpp on the imposed text |
+| NemoChonk | `n4_8gio.sh` | gate N4: speed and memory under the 8 GiB cap |
+| NemoChonk | `n5_gabarit.py`, `n5_client.py`, `n5_opencode.sh` | gate N5: Mistral's chat template, the official OpenAI client, an agent task carried through by OpenCode |
+| NemoChonk | `n6_batterie.sh` | gate N6: the control battery of a version, for this model |
 
 Phase 4 (the MTP module) has no file of its own: it is measured by `p2_protocole.sh` with the
-`--mtp` option, and by `p5_3.sh`.
+`--mtp` option, and by `p5_3.sh`. Gate N2 (the MXFP4 kernels) is `qk kernels`.

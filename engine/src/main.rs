@@ -1,12 +1,15 @@
 //! qk — inference engine for Qwen4-35B-A3B. Phase 2: under 8 GB.
 
+mod ahead;
 mod cache;
 mod calc;
 mod dialogue;
 mod gguf;
 mod json;
 mod kernels;
+mod mistral;
 mod model;
+mod nemo;
 mod saved;
 mod server;
 mod threads;
@@ -134,7 +137,12 @@ fn read_dump(path: &Path) -> std::io::Result<Vec<Record>> {
 /// `qk verify <model.gguf> <llama.cpp values> [force]`: recomputes each known tensor
 /// and measures the gap with llama.cpp. With `force`, fails above 0.1 % (gate P1.2).
 fn verify(model: &Path, dump: &Path, force: bool) -> std::io::Result<()> {
-    let m = open(model)?;
+    let store = weights::WeightStore::open(model, MTP.get().map(|p| p.as_path()))?;
+    let cache_gb = *CACHE_GB.get().unwrap_or(&4.0);
+    if nemo::is(&store) {
+        return verify_nemo(nemo::Nemo::open(store, cache_gb)?, dump, force);
+    }
+    let m = model::Model::open(store, cache_gb)?;
     let records = read_dump(dump)?;
     let tokens: Vec<u32> = records[0].data.iter().map(|b| u32::from_le_bytes(*b)).collect();
     println!("{} tokens; gap = norm of the difference / norm of the reference", tokens.len());
@@ -180,13 +188,43 @@ fn verify(model: &Path, dump: &Path, force: bool) -> std::io::Result<()> {
         let res: Vec<f32> = last.data.iter().map(|b| f32::from_le_bytes(*b)).collect();
         m.head(&res, &mut trace)?;
     }
+    compare(&records, &trace, m.n_embd, &|h| m.output(h, &tokens), force)
+}
+
+/// `verify` for a NemoChonk model: the layers are computed one after the other on a text read
+/// from the start. In forced mode each recorded value is replaced by llama.cpp's, so each
+/// operation, and each layer, starts from the same input as llama.cpp.
+fn verify_nemo(m: nemo::Nemo, dump: &Path, force: bool) -> std::io::Result<()> {
+    let records = read_dump(dump)?;
+    let tokens: Vec<u32> = records[0].data.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    println!("{} tokens; gap = norm of the difference / norm of the reference", tokens.len());
+    let mut trace = model::Trace::default();
+    if force {
+        println!("forced mode: each operation starts from llama.cpp's value");
+        for r in &records[1..] {
+            let v = r.data.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            trace.force.entry((r.name.clone(), r.data.len())).or_default().push_back(v);
+        }
+    }
+    let mut streams = m.start(&tokens)?;
+    for il in 0..m.n_layer {
+        m.layer(&mut streams, il, &mut nemo::LayerMem::default(), &mut trace)?;
+    }
+    m.head(&streams, &mut trace)?;
+    compare(&records, &trace, m.n_embd, &|h| m.output(h, &tokens), force)
+}
+
+/// Compares what qk recorded (`trace`) with llama.cpp's values (`records`), name by name.
+/// `output`: the output of the model from a "result_norm".
+fn compare(records: &[Record], trace: &model::Trace, n_embd: usize, output: &dyn Fn(&[f32]) -> std::io::Result<Vec<(u32, f32, f32)>>, force: bool) -> std::io::Result<()> {
+    let n_tokens = records[0].data.len();
     // The output, from llama.cpp's "result_norm": same preferred token, same probability?
     let part = |name: &str| -> Vec<[u8; 4]> { records.iter().filter(|r| r.name == name).flat_map(|r| r.data.iter().copied()).collect() };
     let (h, top, logp) = (part("result_norm"), part("top1"), part("logp"));
     let mut out_err = 0f64;
-    if h.len() == tokens.len() * m.n_embd && top.len() == tokens.len() {
+    if h.len() == n_tokens * n_embd && top.len() == n_tokens {
         let h: Vec<f32> = h.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        let ours = m.output(&h, &tokens)?;
+        let ours = output(&h)?;
         let wrong = ours.iter().zip(&top).filter(|(o, t)| o.0 != u32::from_le_bytes(**t)).count();
         let gap = ours.iter().zip(&logp).map(|(o, l)| (o.2 - f32::from_le_bytes(*l)).abs()).fold(0f32, f32::max);
         println!("  output: {} positions, {wrong} top tokens different from llama.cpp, largest log-probability gap {gap:.2e}", ours.len());
@@ -330,7 +368,11 @@ fn chain(model: &Path, dump: &Path) -> std::io::Result<()> {
 /// from one end of the model to the other (in one go, or in chunks of tokens if `paquet` is given), and compares position by position the preferred token and the probability given
 /// to the true next token (gate P1.3).
 fn agreement(model: &Path, dump: &Path, save: Option<&String>, step: usize) -> std::io::Result<()> {
-    let m = open(model)?;
+    let store = weights::WeightStore::open(model, MTP.get().map(|p| p.as_path()))?;
+    let cache_gb = *CACHE_GB.get().unwrap_or(&4.0);
+    // the two models read a text the same way: `run` gives, per position, top token, lead and log-probability
+    let (nemo, qwen) = if nemo::is(&store) { (Some(nemo::Nemo::open(store, cache_gb)?), None) } else { (None, Some(model::Model::open(store, cache_gb)?)) };
+    let n_layer = nemo.as_ref().map_or_else(|| qwen.as_ref().map_or(0, |m| m.n_layer), |m| m.n_layer);
     let records = read_dump(dump)?;
     // a dump made in small chunks contains several pieces with the same name: we stitch them back together
     let all = |name: &str| -> Vec<[u8; 4]> { records.iter().filter(|r| r.name == name).flat_map(|r| r.data.iter().copied()).collect() };
@@ -344,7 +386,12 @@ fn agreement(model: &Path, dump: &Path, save: Option<&String>, step: usize) -> s
         calc::profile_on();
     }
     let start = std::time::Instant::now();
-    let ours = m.run(&tokens, step, |done, il| eprint!("\rtoken {done} of {}, layer {} of {} ", tokens.len(), il + 1, m.n_layer))?;
+    let progress = |done: usize, il: usize| eprint!("\rtoken {done} of {}, layer {} of {n_layer} ", tokens.len(), il + 1);
+    let ours = match (&nemo, &qwen) {
+        (Some(m), _) => m.run(&tokens, step, progress)?,
+        (_, Some(m)) => m.run(&tokens, step, progress)?,
+        _ => unreachable!(),
+    };
     eprintln!("\r{} tokens read by qk in {:.0} s", tokens.len(), start.elapsed().as_secs_f64());
     // With QK_PROFILE=1: the time of each operation, per token read (the "blocks" contain the "products").
     let mut ops = calc::profile();
@@ -391,8 +438,7 @@ fn options(args: &[String], r: &mut dialogue::Settings, port: &mut u16, system: 
         let v = it.next().ok_or_else(|| bad(format!("{a}: missing value")))?;
         let num = || v.parse::<f64>().map_err(|_| bad(format!("{a}: number expected, got '{v}'")));
         match a.as_str() {
-            "--reasoning" if matches!(v.as_str(), "off" | "low" | "high" | "xhigh") => r.effort = v.clone(),
-            "--reasoning" => return Err(bad("--reasoning: off, low, high or xhigh".into())),
+            "--reasoning" => r.effort = v.clone(),
             "--temp" => r.temp = num()? as f32,
             "--top-k" => r.top_k = num()? as usize,
             "--top-p" => r.top_p = num()? as f32,
@@ -410,25 +456,40 @@ fn options(args: &[String], r: &mut dialogue::Settings, port: &mut u16, system: 
 /// and stops; without one, waits for your messages (empty line to quit).
 /// `qk serve <model.gguf>`: opens the local OpenAI-compatible API.
 fn talk(model: &Path, args: &[String], serve: bool) -> std::io::Result<()> {
-    let m = open(model)?;
-    let tok = tok::Tokenizer::load(&m.store.g)?;
-    let mut r = dialogue::Settings::of(&m.store.g);
+    let store = weights::WeightStore::open(model, MTP.get().map(|p| p.as_path()))?;
+    let cache_gb = *CACHE_GB.get().unwrap_or(&4.0);
+    if nemo::is(&store) {
+        talk_with(&nemo::Nemo::open(store, cache_gb)?, model, args, serve)
+    } else {
+        talk_with(&model::Model::open(store, cache_gb)?, model, args, serve)
+    }
+}
+
+/// `talk`, for a model of the family `F`.
+fn talk_with<F: dialogue::Family>(m: &F, model: &Path, args: &[String], serve: bool) -> std::io::Result<()> {
+    let tok = tok::Tokenizer::load(m.gguf())?;
+    let mut r = dialogue::Settings::of(m.gguf());
     let (mut port, mut system) = (8080, None);
     let rest = options(args, &mut r, &mut port, &mut system)?;
+    if !F::EFFORTS.contains(&r.effort.as_str()) {
+        return Err(std::io::Error::other(format!("--reasoning: this model knows {}", F::EFFORTS.join(", "))));
+    }
     if serve {
-        // without an explicit setting, the server keeps its saved reads next to the model
-        let kept = saved::DIR.get_or_init(|| model.parent().map(|d| d.join("qk-saved")));
-        match kept {
-            Some(dir) => eprintln!("saved reads kept in {}", dir.display()),
-            None => eprintln!("saved reads off"),
+        if F::SAVES {
+            // without an explicit setting, the server keeps its saved reads next to the model
+            let kept = saved::DIR.get_or_init(|| model.parent().map(|d| d.join("qk-saved")));
+            match kept {
+                Some(dir) => eprintln!("saved reads kept in {}", dir.display()),
+                None => eprintln!("saved reads off"),
+            }
         }
-        return server::serve(&m, &tok, &r, port);
+        return server::serve(m, &tok, &r, port);
     }
     let mut messages: Vec<dialogue::Message> = Vec::new();
     if let Some(text) = system {
         messages.push(dialogue::Message::text("system", text, String::new()));
     }
-    let mut mem = model::Memory::default();
+    let mut mem = F::Mem::default();
     let once = rest.first().cloned();
     loop {
         let question = match &once {
@@ -444,9 +505,9 @@ fn talk(model: &Path, args: &[String], serve: bool) -> std::io::Result<()> {
             return Ok(());
         }
         messages.push(dialogue::Message::text("user", question, String::new()));
-        let prompt = dialogue::tokens(&tok, &dialogue::render(&messages, &[], &r.effort));
+        let prompt = dialogue::tokens(&tok, &F::render(&messages, &[], &r.effort));
         let (mut answer, mut thought, mut was_thinking) = (String::new(), String::new(), false);
-        let report = dialogue::write(&m, &tok, &mut mem, &prompt, &mut r, |text, thinking| {
+        let report = m.write(&tok, &mut mem, &prompt, &mut r, |text, thinking| {
             // reasoning is displayed in grey, the response normally
             let mut out = std::io::stdout();
             if thinking != was_thinking {
@@ -483,7 +544,12 @@ fn talk(model: &Path, args: &[String], serve: bool) -> std::io::Result<()> {
 fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
     use dialogue::Part::{Ctl, Txt};
     let start = std::time::Instant::now();
-    let m = open(model)?;
+    let store = weights::WeightStore::open(model, MTP.get().map(|p| p.as_path()))?;
+    let cache_gb = *CACHE_GB.get().unwrap_or(&4.0);
+    if nemo::is(&store) {
+        return measure_nemo(nemo::Nemo::open(store, cache_gb)?, file, words, start);
+    }
+    let m = model::Model::open(store, cache_gb)?;
     let tok = tok::Tokenizer::load(&m.store.g)?;
     let text = std::fs::read_to_string(file)?;
     if std::env::var_os("QK_PROFILE").is_some() {
@@ -499,6 +565,7 @@ fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
     let mut all = cache::Stats::default();
     let mut clock = [0f64; 3];
     let (mut passes, mut tried, mut right) = (0, 0, 0);
+    let (mut copied, mut copied_right) = (0, 0);
     for (i, (kind, q)) in questions.iter().enumerate() {
         let parts = [Ctl("<|im_start|>"), Txt(format!("user\n{q}\n")), Ctl("<|im_end|>"), Txt("\n".into()), Ctl("<|im_start|>"), Txt("assistant\n".into()), Ctl("<think>")];
         let prompt = dialogue::tokens(&tok, &parts);
@@ -512,6 +579,7 @@ fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
         // the fingerprint of the tokens written: two identical responses have the same one
         let print = mem.tokens[prompt.len()..].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x0100_0000_01b3));
         (passes, tried, right) = (passes + b.passes, tried + b.tried, right + b.right);
+        (copied, copied_right) = (copied + b.copied, copied_right + b.copied_right);
         let c = b.cache;
         println!(
             "[{}/{}] {kind:<5} question {:4} tokens, answer {:4} tokens, {:.2} tokens/s | experts found {:.1} %",
@@ -529,7 +597,7 @@ fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
         written += b.written;
         read += b.prompt;
         secs += b.write_s;
-        all = cache::Stats { hits: all.hits + c.hits, misses: all.misses + c.misses, disk_s: all.disk_s + c.disk_s, wait_s: all.wait_s + c.wait_s };
+        all = all + c;
     }
     let per = |s: f64| 1000.0 * s / written.max(1) as f64;
     println!("{read} tokens read, {written} tokens generated | generation {:.2} tokens/s", written as f64 / secs.max(1e-9));
@@ -544,6 +612,22 @@ fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
         per(all.wait_s),
         per(all.disk_s)
     );
+    if all.ahead > 0 {
+        println!(
+            "read ahead: {:.1} experts per token, {:.1} % of them asked for by their layer; {:.1} per token not landed in time, {:.1} ms waited for them",
+            all.ahead as f64 / written.max(1) as f64,
+            100.0 * all.ahead_used as f64 / all.ahead as f64,
+            all.ahead_late as f64 / written.max(1) as f64,
+            per(all.ahead_wait_s)
+        );
+    }
+    if copied > 0 {
+        println!(
+            "copied from the conversation: {copied} tokens proposed, {copied_right} right ({:.1} %); {:.2} tokens per pass ({passes} passes)",
+            100.0 * copied_right as f64 / copied as f64,
+            written as f64 / passes.max(1) as f64
+        );
+    }
     if m.mtp.is_some() {
         println!(
             "MTP module: {:.2} tokens per pass ({passes} passes), {tried} tokens proposed, {right} right ({:.1} %)",
@@ -560,6 +644,92 @@ fn measure(model: &Path, file: &Path, words: usize) -> std::io::Result<()> {
     );
     // With QK_PROFILE=1: the time of each operation, including reading the questions. The
     // "blocks" contain the "products": the lines do not add up.
+    let mut ops = calc::profile();
+    ops.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (name, secs, calls) in ops {
+        println!("  {:7.1} ms per token, {:6.0} calls per token: {name}", per(secs), calls as f64 / written.max(1) as f64);
+    }
+    Ok(())
+}
+
+/// `bench` for a NemoChonk model: same questions, same sampling settings, same report. Each
+/// question is presented as Mistral's chat template does, and starts from an empty memory.
+fn measure_nemo(m: nemo::Nemo, file: &Path, words: usize, start: std::time::Instant) -> std::io::Result<()> {
+    let tok = tok::Tokenizer::load(&m.store.g)?;
+    let text = std::fs::read_to_string(file)?;
+    if std::env::var_os("QK_PROFILE").is_some() {
+        calc::profile_on();
+    }
+    let questions: Vec<(&str, String)> = text
+        .split("=====")
+        .filter_map(|b| b.trim().split_once('\n').map(|(kind, q)| (kind.trim(), q.trim().to_string())))
+        .collect();
+    let mut r = dialogue::Settings { temp: 1.0, top_k: 20, top_p: 0.95, seed: 1234, max: words, effort: "high".into(), ahead: 0, sure: 0.0 };
+    let eos = m.store.g.u64("tokenizer.ggml.eos_token_id")? as u32;
+    println!("expert cache: {} slots; opened in {:.1} s", m.cache_stats().0, start.elapsed().as_secs_f64());
+    let (mut written, mut secs, mut read, mut read_s) = (0, 0.0, 0, 0.0);
+    let mut all = cache::Stats::default();
+    let mut clock = [0f64; 3];
+    for (i, (kind, q)) in questions.iter().enumerate() {
+        let prompt = dialogue::tokens(&tok, &mistral::render(&[dialogue::Message::text("user", q.clone(), String::new())], &[], "high"));
+        let before = m.spent();
+        let mut mem = nemo::Memory::default();
+        let reading = std::time::Instant::now();
+        m.read_more(&mut mem, &prompt, |_| ())?;
+        read_s += reading.elapsed().as_secs_f64();
+        let (writing, cache_before) = (std::time::Instant::now(), m.cache_stats().1);
+        let mut answer = Vec::new();
+        let mut n = 0;
+        while n < r.max {
+            let id = r.pick(&m.logits(&mem.last)?);
+            if id == eos {
+                break;
+            }
+            answer.extend(tok.piece(id));
+            m.read_more(&mut mem, &[id], |_| ())?;
+            n += 1;
+        }
+        let (write_s, c) = (writing.elapsed().as_secs_f64(), m.cache_stats().1 - cache_before);
+        // the fingerprint of the tokens written: two identical responses have the same one
+        let print = mem.tokens[prompt.len()..].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x0100_0000_01b3));
+        println!(
+            "[{}/{}] {kind:<5} question {:4} tokens, answer {n:4} tokens, {:.2} tokens/s | experts found {:.1} %",
+            i + 1,
+            questions.len(),
+            prompt.len(),
+            n as f64 / write_s.max(1e-9),
+            100.0 * c.hits as f64 / (c.hits + c.misses).max(1) as f64
+        );
+        println!("        fingerprint {print:016x}");
+        println!("        start: {}", String::from_utf8_lossy(&answer).chars().take(160).map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch }).collect::<String>());
+        // reading the question counts in these three durations, not in the generation speed
+        (0..3).for_each(|k| clock[k] += m.spent()[k] - before[k]);
+        written += n;
+        read += prompt.len();
+        secs += write_s;
+        all = all + c;
+    }
+    let per = |s: f64| 1000.0 * s / written.max(1) as f64;
+    println!("{read} tokens read, {written} tokens generated | generation {:.2} tokens/s", written as f64 / secs.max(1e-9));
+    println!("questions read at {:.1} tokens/s", read as f64 / read_s.max(1e-9));
+    println!(
+        "experts found in the cache: {:.1} %; {:.1} read from the SSD per token",
+        100.0 * all.hits as f64 / (all.hits + all.misses).max(1) as f64,
+        all.misses as f64 / written.max(1) as f64
+    );
+    println!(
+        "per token: {:.1} ms in all, of which {:.1} ms waiting for the SSD; the SSD read for {:.1} ms (reads added up)",
+        per(secs),
+        per(all.wait_s),
+        per(all.disk_s)
+    );
+    let total: f64 = clock.iter().sum();
+    println!(
+        "compute, reading the questions included: mixers and attention {:.0} %, feed-forward {:.0} %, output {:.0} %",
+        100.0 * clock[0] / total,
+        100.0 * clock[1] / total,
+        100.0 * clock[2] / total
+    );
     let mut ops = calc::profile();
     ops.sort_by(|a, b| b.1.total_cmp(&a.1));
     for (name, secs, calls) in ops {
@@ -727,12 +897,14 @@ fn template(model: &Path, file: &Path, effort: &str) -> std::io::Result<()> {
     let list = if conv.has("messages") { conv.get("messages") } else { &conv };
     let messages = list.arr().iter().map(dialogue::Message::of).collect::<Result<Vec<_>, _>>().map_err(std::io::Error::other)?;
     let tools = dialogue::tool_specs(conv.get("tools")).map_err(std::io::Error::other)?;
-    let parts = dialogue::render(&messages, &tools, effort);
+    let nemo = g.meta.get("general.architecture").and_then(Val::as_str) == Some("nemochonk");
+    let parts = if nemo { mistral::render(&messages, &tools, effort) } else { dialogue::render(&messages, &tools, effort) };
     let mut out = std::io::stdout();
     for p in &parts {
         match p {
             dialogue::Part::Ctl(s) => out.write_all(s.as_bytes())?,
             dialogue::Part::Txt(s) => out.write_all(s.as_bytes())?,
+            dialogue::Part::Raw(_) => {}
         }
     }
     writeln!(out, "\n--- tokens ---\n{:?}", dialogue::tokens(&tok, &parts))
@@ -760,17 +932,21 @@ fn main() -> ExitCode {
         }
         args.drain(i..i + 2);
     }
-    for (name, store, scale) in [("--ahead", &dialogue::AHEAD, 1.0), ("--sure", &dialogue::SURE, 1000.0), ("--shortlist", &model::SHORT, 1.0)] {
+    for (name, store, scale) in [("--ahead", &dialogue::AHEAD, 1.0), ("--sure", &dialogue::SURE, 1000.0), ("--shortlist", &model::SHORT, 1.0), ("--lookahead", &model::LOOKAHEAD, 1.0), ("--prefer-cached", &model::PREFER, 1000.0), ("--lookup", &dialogue::LOOKUP, 1.0)] {
         if let Some(i) = args.iter().position(|a| a == name) {
             match args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
                 Some(v) if v >= 0.0 => store.store((v * scale).round() as usize, std::sync::atomic::Ordering::Relaxed),
                 _ => {
-                    eprintln!("error: {name} expects a number (--ahead 2: two tokens proposed per pass; --sure 0.7: only proposals at least 70 % sure; --shortlist 256: the module scores its 256 best tokens, 0: the whole vocabulary)");
+                    eprintln!("error: {name} expects a number (--ahead 2: two tokens proposed per pass; --sure 0.7: only proposals at least 70 % sure; --shortlist 256: the module scores its 256 best tokens, 0: the whole vocabulary; --lookahead 6: the 6 likeliest experts of the next layer are read ahead, 0: none; --prefer-cached 0.25: experts already in memory have their router score raised by 0.25, which changes the answers, 0: no; --lookup 16: up to 16 tokens per pass are copied from the conversation when it repeats itself, then checked by the model, 0: none)");
                     return ExitCode::from(2);
                 }
             }
             args.drain(i..i + 2);
         }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--keep-reasoning") {
+        args.remove(i);
+        server::KEEP.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(i) = args.iter().position(|a| a == "--saved") {
         match args.get(i + 1).map(String::as_str) {
@@ -785,10 +961,15 @@ fn main() -> ExitCode {
     }
     if let Some(i) = args.iter().position(|a| a == "--kernel") {
         match args.get(i + 1).map(String::as_str) {
-            Some("simple") => kernels::FORCE_SIMPLE.store(true, std::sync::atomic::Ordering::Relaxed),
+            Some("simple") => kernels::FORCED.store(1, std::sync::atomic::Ordering::Relaxed),
+            Some("avx2") if kernels::Avx2::detect().is_some() => kernels::FORCED.store(2, std::sync::atomic::Ordering::Relaxed),
+            Some("avx2") => {
+                eprintln!("error: --kernel avx2: this processor lacks AVX2, FMA or F16C");
+                return ExitCode::from(2);
+            }
             Some("fast") => {}
             _ => {
-                eprintln!("error: --kernel expects simple or fast");
+                eprintln!("error: --kernel expects simple, fast or avx2");
                 return ExitCode::from(2);
             }
         }
@@ -822,7 +1003,7 @@ fn main() -> ExitCode {
         }
         (Some(cmd @ ("chat" | "serve")), Some(model)) => talk(Path::new(model), &args[3..], cmd == "serve"),
         _ => {
-            eprintln!("usage: qk chat <model.gguf> [question] [--reasoning off|low|high|xhigh] [--temp T] [--max N] [--seed N] [--system text]\n       qk serve <model.gguf> [--port 8080] [same options]\n       qk info <model.gguf> [tensors]\n       qk tok <model.gguf> <corpus> <output> [special]\n       qk verify <model.gguf> <llama.cpp values> [force]\n       qk chain <model.gguf> <llama.cpp dump>\n       qk agree <model.gguf> <llama.cpp dump> [output] [tokens per chunk]\n       qk bench <model.gguf> <questions.txt> [tokens per question]\n       qk kernels\ncommon options: --cache <GB> for the expert cache memory (4 by default), --threads <N> for the number of compute threads (one per core by default), --mtp <module.gguf> to join the MTP module, --saved <dir>|off for the reads saved to disk, --kernel simple for the reference computation");
+            eprintln!("usage: qk chat <model.gguf> [question] [--reasoning off|low|high|xhigh] [--temp T] [--max N] [--seed N] [--system text]\n       qk serve <model.gguf> [--port 8080] [same options]\n       qk info <model.gguf> [tensors]\n       qk tok <model.gguf> <corpus> <output> [special]\n       qk verify <model.gguf> <llama.cpp values> [force]\n       qk chain <model.gguf> <llama.cpp dump>\n       qk agree <model.gguf> <llama.cpp dump> [output] [tokens per chunk]\n       qk bench <model.gguf> <questions.txt> [tokens per question]\n       qk kernels\ncommon options: --cache <GB> for the expert cache memory (4 by default), --threads <N> for the number of compute threads (one per core by default), --mtp <module.gguf> to join the MTP module, --saved <dir>|off for the reads saved to disk, --keep-reasoning for the server to put its past responses back as it wrote them, --kernel simple for the reference computation, --kernel avx2 for the AVX2 kernel where AVX-512 is available");
             return ExitCode::from(2);
         }
     };

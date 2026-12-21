@@ -5,3 +5,6 @@ target/
 *.exe
 dl_mtp/
 __pycache__/
+dl_llamacpp_b13526/
+dl_huihui/
+dl_nemochonk/

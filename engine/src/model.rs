@@ -2,6 +2,7 @@
 //! (`qwen4exp.cpp`). Each function is named after the llama.cpp tensor its
 //! output is compared against.
 
+use crate::ahead::{Ahead, Job};
 use crate::cache::{Cache, Stats};
 use crate::calc::{dots, dots8, each, each_chunk, l2_norm, lap, par, par_map, rms_norm, round_f16, sigmoid, silu, softplus, timed, Mat, Q8K};
 use crate::gguf::Val;
@@ -62,7 +63,7 @@ pub struct Trace {
     pub picks: Vec<(usize, Vec<Vec<u32>>)>,
     /// Per layer: the experts selected by the router, `n_expert_used` per token.
     pub experts: Vec<(usize, Vec<u32>)>,
-    off: bool,
+    pub(crate) off: bool,
 }
 
 impl Trace {
@@ -71,11 +72,11 @@ impl Trace {
         Trace { off: true, ..Trace::default() }
     }
 
-    fn put(&mut self, name: &str, il: usize, v: &mut [f32]) {
+    pub(crate) fn put(&mut self, name: &str, il: usize, v: &mut [f32]) {
         self.put_as(format!("{name}-{il}"), v)
     }
 
-    fn put_as(&mut self, name: String, v: &mut [f32]) {
+    pub(crate) fn put_as(&mut self, name: String, v: &mut [f32]) {
         if self.off {
             return;
         }
@@ -96,7 +97,8 @@ pub struct Model {
     pub n_hc: usize,
     /// Linear attention: head size, number of key heads, number of value heads.
     pub gdn: (usize, usize, usize),
-    /// Number of experts consulted per token.
+    /// Number of experts per layer, and number consulted per token.
+    pub n_expert: u64,
     pub n_expert_used: usize,
     pub attn: Attn,
     pub engram: Engram,
@@ -109,11 +111,30 @@ pub struct Model {
     vecs: Mutex<HashMap<String, Arc<Vec<f32>>>>,
     /// Experts read from the SSD, held in fixed-size memory.
     cache: Mutex<Cache>,
+    /// The threads that read ahead, started at the first use.
+    ahead: std::sync::OnceLock<Option<Ahead>>,
+    /// True if the cache has a slot for every expert: nothing is ever read twice, reading ahead is pointless.
+    whole: bool,
+    /// Per layer: the running mean of the gates its stream mixing gave before the experts
+    /// (`hc_mix_at`), kept only to guess the experts of a layer ahead of time (`guess_next`).
+    gates: Mutex<Vec<Vec<f32>>>,
     /// Seconds spent in attention, in the experts and in the output (see `spent`).
     clock: Mutex<[f64; 3]>,
     /// Sketch of the output table (`Mat::sketch`), built at the first draft.
     sketch: std::sync::OnceLock<(Vec<u64>, Vec<f32>)>,
 }
+
+/// Reading ahead (option `--lookahead`): number of experts guessed per token for the next
+/// layer and fetched from the SSD before it asks for them. 0: no reading ahead.
+pub static LOOKAHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Reads ahead in flight at once, and the most tokens a pass may hold for its experts to be guessed.
+const AHEAD_LANES: usize = 12;
+const AHEAD_TOKENS: usize = 4;
+
+/// Routing toward the cache (option `--prefer-cached`, in thousandths): bonus added to the
+/// router's score of an expert already in memory (0: none). It changes which experts answer, so
+/// the answers are no longer those of the reference computation; off by default.
+pub static PREFER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Number of tokens whose score `shortlist` actually computes.
 pub static SHORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(256);
@@ -337,6 +358,7 @@ impl Model {
         let bytes = store.expert_bytes()?;
         let places = ((cache_gb * 1e9) as usize / Expert::footprint(bytes)).max(g.u64("qwen4exp.expert_count")? as usize);
         let cache = Mutex::new(Cache::new(places, bytes));
+        let whole = places as u64 >= (g.u64("qwen4exp.block_count")? + 1) * g.u64("qwen4exp.expert_count")?;
         let list = |key: &str| -> io::Result<Vec<u64>> {
             g.arr(key)?.iter().map(|v| v.as_u64().ok_or_else(|| bad(format!("{key}: integer expected")))).collect()
         };
@@ -353,7 +375,9 @@ impl Model {
         let per_layer = |key: &str| -> io::Result<&[Val]> {
             g.side.get(key).or_else(|| g.meta.get(key)).and_then(Val::as_arr).ok_or_else(|| bad(format!("missing metadata: {key}")))
         };
-        let n_layer = g.u64("qwen4exp.block_count")? as usize;
+        // a file that carries its own MTP layer counts it among its blocks: the trunk is the rest
+        let own = g.meta.get("qwen4exp.nextn_predict_layers").and_then(Val::as_u64).unwrap_or(0);
+        let n_layer = (g.u64("qwen4exp.block_count")? - own) as usize;
         let mtp = store.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_ok().then_some(n_layer);
         let n_heads = (engram.ngram - 1) * engram.heads_per_ngram;
         if engram.multipliers.len() < engram.ngram || engram.head_offsets.len() < n_heads || engram.head_sizes.len() < n_heads {
@@ -370,6 +394,7 @@ impl Model {
                 g.u64("qwen4exp.ssm.group_count")? as usize,
                 g.u64("qwen4exp.ssm.time_step_rank")? as usize,
             ),
+            n_expert: g.u64("qwen4exp.expert_count")?,
             n_expert_used: g.u64("qwen4exp.expert_used_count")? as usize,
             attn: Attn {
                 heads: g.u64("qwen4exp.attention.head_count")? as usize,
@@ -388,6 +413,9 @@ impl Model {
             mats: Mutex::default(),
             vecs: Mutex::default(),
             cache,
+            ahead: std::sync::OnceLock::new(),
+            whole,
+            gates: Mutex::default(),
             clock: Mutex::default(),
             sketch: std::sync::OnceLock::new(),
         })
@@ -429,16 +457,18 @@ impl Model {
     ///
     /// `part`: "attn" (before attention) or "ffn" (before the experts).
     pub fn hc_mix(&self, x: &[f32], il: usize, part: &str, tr: &mut Trace) -> io::Result<(Vec<f32>, Vec<f32>)> {
-        self.hc_mix_at(x, &format!("blk.{il}.hc_{part}"), &format!("-{il}"), tr)
+        let learn = (part == "ffn" && tr.off && il < self.n_layer && self.lookahead() > 0).then_some(il);
+        self.hc_mix_at(x, &format!("blk.{il}.hc_{part}"), &format!("-{il}"), tr, learn)
     }
 
     /// The final mix, before the output: same computation, without "inject" weights ("result_norm").
     pub fn head(&self, x: &[f32], tr: &mut Trace) -> io::Result<Vec<f32>> {
-        Ok(self.hc_mix_at(x, "output_hc", "", tr)?.0)
+        Ok(self.hc_mix_at(x, "output_hc", "", tr, None)?.0)
     }
 
     /// `prefix`: start of the weight names; `tag`: suffix of llama.cpp's names ("-3" or nothing).
-    fn hc_mix_at(&self, x: &[f32], prefix: &str, tag: &str, tr: &mut Trace) -> io::Result<(Vec<f32>, Vec<f32>)> {
+    /// `learn`: the layer whose running mean of gates these gates update (`guess_next`).
+    fn hc_mix_at(&self, x: &[f32], prefix: &str, tag: &str, tr: &mut Trace, learn: Option<usize>) -> io::Result<(Vec<f32>, Vec<f32>)> {
         let (n, hc) = (self.n_embd, self.n_hc);
         let name = |what: &str| format!("{prefix}_{what}.weight");
         let label = |what: &str| format!("{what}{tag}");
@@ -470,6 +500,18 @@ impl Model {
         let mut gate = self.mat(&name("up"))?.mul(&lo);
         tr.put_as(label("hc_gate"), &mut gate);
         each(&mut gate, |_, g| sigmoid(g));
+        if let Some(l) = learn {
+            // the mean over this call's tokens enters the running mean for a tenth
+            let mut gates = self.gates.lock().unwrap();
+            gates.resize(self.n_layer, Vec::new());
+            let (mean, share) = (&mut gates[l], 1.0 / (gate.len() / (n * hc)) as f32);
+            let fresh = mean.is_empty();
+            mean.resize(n * hc, 0.0);
+            for (i, m) in mean.iter_mut().enumerate() {
+                let now = gate.iter().skip(i).step_by(n * hc).sum::<f32>() * share;
+                *m = if fresh { now } else { 0.9 * *m + 0.1 * now };
+            }
+        }
         let mut mixed = par(x.len() / (n * hc), |t| {
             let (tok, g) = (&xn[t * n * hc..][..n * hc], &gate[t * n * hc..][..n * hc]);
             (0..n).map(|e| (0..hc).fold(0f32, |acc, s| acc + tok[s * n + e] * g[s * n + e]) * (1.0 / hc as f32)).collect()
@@ -894,7 +936,9 @@ impl Model {
     /// The experts (`build_layer_ffn`, `build_moe_ffn`). A router scores the layer's 256 experts for
     /// each token and keeps 8; only those are read and computed. A "shared"
     /// expert is added for all tokens. Input and output: [n_embd × tokens].
-    pub fn ffn(&self, x: &[f32], il: usize, tr: &mut Trace) -> io::Result<Vec<f32>> {
+    ///
+    /// `guess`: the experts the next layer will probably pick (`guess_next`), to read ahead.
+    pub fn ffn(&self, x: &[f32], il: usize, tr: &mut Trace, guess: &[u32]) -> io::Result<Vec<f32>> {
         let (n, used) = (self.n_embd, self.n_expert_used);
         let name = |what: &str| format!("blk.{il}.{what}.weight");
         let n_tok = x.len() / n;
@@ -912,12 +956,24 @@ impl Model {
         });
         tr.put("ffn_moe_probs", il, &mut probs);
 
+        let key = |e: usize| (il * n_exp + e) as u32;
+        let mut cache = self.cache.lock().unwrap();
+        let ahead = if tr.off { self.ahead() } else { None };
+        if let Some(a) = ahead {
+            a.absorb(&mut cache);
+        }
+        // Routing toward the cache, if asked for: an expert already in memory has its score raised.
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let prefer = if tr.off { PREFER.load(relaxed) as f32 / 1000.0 } else { 0.0 };
+        let boost: Vec<f32> = if prefer > 0.0 { (0..n_exp).map(|e| if cache.get(key(e)).is_some() { prefer.exp() } else { 1.0 }).collect() } else { Vec::new() };
+        let rank = |p: &[f32], e: usize| if boost.is_empty() { p[e] } else { p[e] * boost[e] };
+
         // The best `used` experts, from most to least probable; their weights rescaled to sum to 1.
         let (mut picks, mut weights) = (Vec::with_capacity(n_tok * used), Vec::with_capacity(n_tok * used));
         let best = par_map(n_tok, |t| {
             let p = &probs[t * n_exp..(t + 1) * n_exp];
             let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+            order.sort_by(|&a, &b| rank(p, b).total_cmp(&rank(p, a)).then(a.cmp(&b)));
             order.truncate(used);
             order
         });
@@ -932,16 +988,13 @@ impl Model {
         tr.put("ffn_moe_weights_sum_clamped", il, &mut sums);
         weights.chunks_exact_mut(used).zip(&sums).for_each(|(w, &s)| w.iter_mut().for_each(|v| *v /= s));
         tr.put("ffn_moe_weights_norm", il, &mut weights);
-
         // Each selected expert: two projections to 512 values, combined, then back to n_embd.
-        let key = |e: usize| (il * n_exp + e) as u32;
         let mut wanted: Vec<u32> = picks.iter().map(|&e| key(e)).collect();
         wanted.sort_unstable();
         wanted.dedup();
         tr.experts.push((il, picks.iter().map(|&e| e as u32).collect()));
         lap("experts: router and selection", &mut clock);
-        let mut cache = self.cache.lock().unwrap();
-        let misses = cache.claim(&wanted)?;
+        let (misses, awaited) = cache.claim(&wanted, key(0)..key(n_exp))?;
         lap("experts: cache slots", &mut clock);
         // Each token's activations, rounded once for all of its experts.
         let acts = par_map(n_tok, |t| Q8K::of(&x[t * n..(t + 1) * n]));
@@ -1045,7 +1098,14 @@ impl Model {
         };
         let to_read = if failed.lock().unwrap().is_some() { 0 } else { pieces.len() };
         let mut waiting = Instant::now();
+        if let (Some(a), true) = (ahead, to_read > 0) {
+            a.hold();
+        }
         let (early, shared_early, early_down) = crate::threads::aside(to_read, &fetch, |pending| {
+            // The reads this layer waits for have left: those of the next layer's guess can follow.
+            if let Some(a) = ahead {
+                self.read_ahead(a, &mut cache, il + 1, guess);
+            }
             let early = timed(|| "experts: input (2 Q4_K products per choice)".into(), || enter(&cache, &here));
             let shared_early = if tr.off { Some(shared(tr)) } else { None };
             // The return of the experts already present does not wait for the missing ones: it is computed here too.
@@ -1067,6 +1127,9 @@ impl Model {
             (early, shared_early, early_down)
         });
         let waited = waiting.elapsed().as_secs_f64();
+        if let Some(a) = ahead {
+            a.release();
+        }
         drop(pieces);
         lap("experts: SSD read, input of those present, shared expert", &mut clock);
         let failed = failed.into_inner().unwrap();
@@ -1079,6 +1142,16 @@ impl Model {
         }
         if let Some(e) = failed {
             return Err(e);
+        }
+        // The experts of this layer that were being read ahead: they are waited for here.
+        if let (Some(a), false) = (ahead, awaited.is_empty()) {
+            let start = Instant::now();
+            a.wait_for(&mut cache, &awaited);
+            cache.stats.wait_s += start.elapsed().as_secs_f64();
+            cache.stats.ahead_wait_s += start.elapsed().as_secs_f64();
+            if awaited.iter().any(|&k| cache.get(k).is_none()) {
+                return Err(io::Error::other("an expert read ahead could not be read"));
+            }
         }
         let late: Vec<usize> = (0..picks.len()).filter(|i| here.binary_search(i).is_err()).collect();
         let late_done = timed(|| "experts: input (2 Q4_K products per choice)".into(), || enter(&cache, &late));
@@ -1155,8 +1228,9 @@ impl Model {
 
     /// The "experts" half of a layer: stream mixing, experts, redistribution.
     pub fn layer_ffn(&self, res: &mut [f32], il: usize, tr: &mut Trace) -> io::Result<()> {
+        let guess = if tr.off { timed(|| "experts: guess of the next layer".into(), || self.guess_next(res, il + 1))? } else { Vec::new() };
         let (mixed, inject) = timed(|| "block: stream mixing".into(), || self.hc_mix(res, il, "ffn", tr))?;
-        let out = timed(|| "block: experts".into(), || self.ffn(&mixed, il, tr))?;
+        let out = timed(|| "block: experts".into(), || self.ffn(&mixed, il, tr, &guess))?;
         timed(|| "block: redistribution".into(), || self.hc_combine(res, &out, &inject, il, "l_last", tr));
         Ok(())
     }
@@ -1253,6 +1327,71 @@ impl Model {
             mix(format!("blk.{l}.hc_attn")).into_iter().chain(attn.map(|w| format!("blk.{l}.{w}.weight"))).collect()
         };
         names.iter().map(|name| self.mat(name)).collect()
+    }
+
+    /// Number of experts guessed per token for the next layer (`--lookahead`); 0: no reading ahead.
+    fn lookahead(&self) -> usize {
+        if self.whole { 0 } else { LOOKAHEAD.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The threads that read ahead, if the option is on.
+    fn ahead(&self) -> Option<&Ahead> {
+        if self.lookahead() == 0 {
+            return None;
+        }
+        self.ahead
+.get_or_init(|| self.store.reader(AHEAD_LANES).ok().map(|disk| Ahead::start(disk, AHEAD_LANES))).as_ref()
+    }
+
+    /// Guesses the experts layer `l` will pick, from the residual `res` of the layer before it,
+    /// taken before its experts: the keys of the `--lookahead` likeliest per token. It is the
+    /// router of layer `l` on a stream mixed like `hc_mix_at` does, except that the gates are
+    /// not computed: the running mean of those the layer gave the previous tokens stands in
+    /// for them. Measured on December 20: 73 % of these guesses are asked for by the layer,
+    /// 75 % with the real gates, which cost two more products per guess.
+    fn guess_next(&self, res: &[f32], l: usize) -> io::Result<Vec<u32>> {
+        let (n, hc) = (self.n_embd, self.n_hc);
+        let width = self.lookahead();
+        if width == 0 || l >= self.n_layer || res.len() > AHEAD_TOKENS * n * hc {
+            return Ok(Vec::new());
+        }
+        let gamma = self.vec(&format!("blk.{l}.hc_ffn_norm.weight"))?;
+        let mut mixed = Vec::with_capacity(res.len() / hc);
+        {
+            let gates = self.gates.lock().unwrap();
+            let Some(mean) = gates.get(l).filter(|m| !m.is_empty()) else { return Ok(Vec::new()) };
+            let mut xn = res.to_vec();
+            rms_norm(&mut xn, n, self.eps);
+            for tok in xn.chunks_exact(n * hc) {
+                mixed.extend((0..n).map(|e| (0..hc).fold(0f32, |acc, s| acc + tok[s * n + e] * gamma[s * n + e] * mean[s * n + e]) * (1.0 / hc as f32)));
+            }
+        }
+        let scores = self.mat(&format!("blk.{l}.ffn_gate_inp.weight"))?.mul(&mixed);
+        let n_exp = scores.len() / (mixed.len() / n);
+        let mut keys = Vec::new();
+        for p in scores.chunks_exact(n_exp) {
+            let mut order: Vec<u32> = (0..n_exp as u32).collect();
+            order.sort_by(|&a, &b| p[b as usize].total_cmp(&p[a as usize]).then(a.cmp(&b)));
+            keys.extend(order[..width.min(n_exp)].iter().map(|&e| (l * n_exp) as u32 + e));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Has the experts of layer `l` in `keys` (a guess) read ahead, those missing from the
+    /// cache. A wrong guess costs a read and, for a moment, a slot of the cache; it changes no
+    /// result.
+    fn read_ahead(&self, a: &Ahead, cache: &mut Cache, l: usize, keys: &[u32]) {
+        let n_exp = self.n_expert as usize;
+        let mut jobs = Vec::new();
+        for mut miss in cache.reserve(keys) {
+            match self.store.expert_spans(l, miss.key as usize - l * n_exp, &mut miss.expert) {
+                Ok(spans) => jobs.push(Job { miss, spans }),
+                Err(_) => cache.land(miss, false),
+            }
+        }
+        a.send(jobs);
     }
 
     /// A whole layer, from its input residual to its output residual ("l_last").
@@ -1373,7 +1512,7 @@ impl Model {
     /// "result_norm" of the MTP module from its block's residual: `logits` derives the scores from it.
     pub fn mtp_head(&self, res: &[f32]) -> io::Result<Vec<f32>> {
         let il = self.mtp.ok_or_else(|| bad("MTP module missing: option --mtp <file>"))?;
-        Ok(self.hc_mix_at(res, &format!("blk.{il}.nextn.hc_head"), "", &mut Trace::quiet())?.0)
+        Ok(self.hc_mix_at(res, &format!("blk.{il}.nextn.hc_head"), "", &mut Trace::quiet(), None)?.0)
     }
 
     /// The MTP module follows the trunk's read: each position passes it its residual with the token
@@ -1635,7 +1774,7 @@ impl Model {
 
 /// The three numbers of `Model::output` for the positions from `first`: `all` holds
 /// their scores, `per` per position.
-fn output_stats(all: &[f32], per: usize, tokens: &[u32], first: usize) -> Vec<f32> {
+pub(crate) fn output_stats(all: &[f32], per: usize, tokens: &[u32], first: usize) -> Vec<f32> {
     par(all.len() / per, |i| {
         let t = first + i;
         let logits = &all[i * per..(i + 1) * per];

@@ -73,12 +73,14 @@ const KINDS: &[Kind] = &[
     Kind { id: 13, name: "Q5_K", block_bytes: 176, block_items: 256 },
     Kind { id: 14, name: "Q6_K", block_bytes: 210, block_items: 256 },
     Kind { id: 20, name: "IQ4_NL", block_bytes: 18, block_items: 32 },
+    Kind { id: 23, name: "IQ4_XS", block_bytes: 136, block_items: 256 },
     Kind { id: 24, name: "I8", block_bytes: 1, block_items: 1 },
     Kind { id: 25, name: "I16", block_bytes: 2, block_items: 1 },
     Kind { id: 26, name: "I32", block_bytes: 4, block_items: 1 },
     Kind { id: 27, name: "I64", block_bytes: 8, block_items: 1 },
     Kind { id: 28, name: "F64", block_bytes: 8, block_items: 1 },
     Kind { id: 30, name: "BF16", block_bytes: 2, block_items: 1 },
+    Kind { id: 39, name: "MXFP4", block_bytes: 17, block_items: 32 },
 ];
 
 /// A tensor: where it is, not what it contains.
@@ -213,6 +215,10 @@ fn read_piece(path: &Path, file: usize, tensors: &mut Vec<Tensor>) -> io::Result
             .find(|k| k.id == id)
             .ok_or_else(|| bad(format!("unsupported tensor format {id} ({name})")))?;
         let offset = c.u64()?;
+        // some files write every tensor with four sizes, the unused ones at 1: they are dropped
+        while dims.len() > 1 && dims.last() == Some(&1) {
+            dims.pop();
+        }
         tensors.push(Tensor { name, dims, kind, file, offset });
     }
 
