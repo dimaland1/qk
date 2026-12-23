@@ -4,7 +4,7 @@
 
 use crate::ahead::{Ahead, Job};
 use crate::cache::{Cache, Stats};
-use crate::calc::{dots, dots8, each, each_chunk, l2_norm, lap, par, par_map, rms_norm, round_f16, sigmoid, silu, softplus, timed, Mat, Q8K};
+use crate::calc::{best, dots, dots8, each, each_chunk, l2_norm, lap, par, par_map, rms_norm, round_f16, sigmoid, silu, softplus, timed, Mat, Q8K};
 use crate::gguf::Val;
 use crate::kernels::{self, PACK};
 use crate::weights::{Expert, WeightStore};
@@ -972,10 +972,7 @@ impl Model {
         let (mut picks, mut weights) = (Vec::with_capacity(n_tok * used), Vec::with_capacity(n_tok * used));
         let best = par_map(n_tok, |t| {
             let p = &probs[t * n_exp..(t + 1) * n_exp];
-            let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &b| rank(p, b).total_cmp(&rank(p, a)).then(a.cmp(&b)));
-            order.truncate(used);
-            order
+            best((0..n_exp).collect(), used, |e| rank(p, e))
         });
         for (order, p) in best.iter().zip(probs.chunks_exact(n_exp)) {
             picks.extend_from_slice(order);
@@ -1370,9 +1367,7 @@ impl Model {
         let n_exp = scores.len() / (mixed.len() / n);
         let mut keys = Vec::new();
         for p in scores.chunks_exact(n_exp) {
-            let mut order: Vec<u32> = (0..n_exp as u32).collect();
-            order.sort_by(|&a, &b| p[b as usize].total_cmp(&p[a as usize]).then(a.cmp(&b)));
-            keys.extend(order[..width.min(n_exp)].iter().map(|&e| (l * n_exp) as u32 + e));
+            keys.extend(best((0..n_exp).collect(), width, |e| p[e]).iter().map(|&e| (l * n_exp + e) as u32));
         }
         keys.sort_unstable();
         keys.dedup();
@@ -1806,4 +1801,33 @@ fn repack(mem: &[f32], d: usize, to_packs: bool) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The number of tokens read at the end of a chunk is where the chunk ends in the text.
+    #[test]
+    fn a_chunk_knows_where_it_ends() {
+        let tokens: Vec<u32> = (0..10).collect();
+        assert_eq!(mem_len(&tokens, &tokens[2..5]), 5);
+        assert_eq!(mem_len(&tokens, &tokens[..0]), 0);
+        assert_eq!(mem_len(&tokens, &tokens[7..]), 10);
+    }
+
+    /// The memories of linear attention go to the kernel's packs of 16 rows and back unchanged,
+    /// and a value lands where the kernel expects it.
+    #[test]
+    fn the_memories_change_layout_and_back() {
+        let d = 32;
+        let mem: Vec<f32> = (0..2 * d * d).map(|i| i as f32).collect();
+        let packs = repack(&mem, d, true);
+        assert_eq!(repack(&packs, d, false), mem);
+        // second matrix, row 17, column 3: second pack, column 3, line 1
+        assert_eq!(packs[d * d + (d + 3) * PACK + 1], mem[d * d + 17 * d + 3]);
+        let mut sorted = packs.clone();
+        sorted.sort_by(f32::total_cmp);
+        assert_eq!(sorted, mem, "every value is kept, once");
+    }
 }

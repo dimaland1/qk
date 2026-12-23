@@ -1,0 +1,13 @@
+# Fiche d'empreintes — le petit Ming (Ming-3.0-audio-tiny), experts en 4 bits : le fichier d'usage.
+# Lue par gates/batterie.sh. Ming n'a pas d'empreinte de banc : sa preuve est l'accord avec le
+# programme officiel sur un texte imposé de 3 740 positions. La référence (ming_officiel.bin,
+# 60 Ko) a été écrite une fois par le programme officiel (gates/m1_texte.sh, gates/m1_reference.py) ;
+# la rejouer ne demande plus ni ce programme ni son environnement.
+# Les portes de l'oreille (gates/m2_ecoute.sh) et de la voix (gates/vm4_voix.py à vm6_arret.sh)
+# restent à part : elles demandent les fichiers d'origine et la voix.
+NOM="Ming petit (experts en 4 bits)"
+FICHIER=dl_ming_tiny/qk/ming-tiny-q4_0.gguf
+SOURCE="Hugging Face, inclusionAI/Ming-3.0-audio-tiny (17,8 Go), converti par : qk convert dl_ming_tiny dl_ming_tiny/qk/ming-tiny-q4_0.gguf"
+OPTIONS=""
+ACCORD=gates/empreintes/ming_officiel.bin
+ACCORD_ATTENDU=("3740 positions; top token identical to the official program: 3429 (91.68 %)" "perplexity on the true next token: qk 5.7640, official 5.6803 (gap +1.47 %)")

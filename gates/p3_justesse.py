@@ -18,7 +18,7 @@ import http.client, json, os, re, socket, subprocess, sys, time
 TIRAGES = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8089
 SEUIL = 20 / 24
-MODELE = os.environ.get("QK_MODELE", "dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+MODELE = os.environ.get("QK_MODELE", "dl_huihui/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
 OPTIONS = os.environ.get("QK_OPTIONS", "").split()
 SUFFIXE = os.environ.get("QK_SUFFIXE", "")
 QK = os.path.abspath("engine/target/release/qk.exe")

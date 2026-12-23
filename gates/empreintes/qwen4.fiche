@@ -1,0 +1,13 @@
+# Fiche d'empreintes — Qwen4-35B-A3B, Q4_K_M : le Qwen4 des phases 1 à 5 et de la version 0.7.0.
+# Lue par gates/batterie.sh. Les empreintes sont celles de la version figée 0.7.0.
+# Retiré du disque le 22 décembre 2026 (porte S5) : la batterie le dit « absent, sauté ».
+# Pour le remettre : télécharger ses trois morceaux dans dl_qwen4/ (voir SOURCE), puis lancer
+# ./gates/batterie.sh : ses 8 empreintes doivent sortir. Les portes des phases 1 à 5 et les
+# contrôles de gel (vitesse sous 8 Gio, justesse : 17 scripts de gates/) pointent sur ce fichier.
+NOM="Qwen4 normal (Q4_K_M)"
+FICHIER=dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+SOURCE="Hugging Face, ggml-org : Qwen4-35B-A3B-Q4_K_M, 3 morceaux (-00001-of-00003 à -00003-of-00003), 32,9 Go"
+OPTIONS=""
+BANC_150="a9fcc70a84d50d80 31488e2f70656583 1fe3375a92bb33ba d16068c550fedd1a"
+BANC_600="f93a89e109ec30f5 1797b02d174e7791 bdfaa2f9e12d85ec c8d5ec0080f2d68b"
+TIRAGE=oui

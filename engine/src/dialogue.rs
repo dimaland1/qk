@@ -12,7 +12,7 @@ use std::io;
 use std::time::Instant;
 
 /// A message in the conversation. `role`: system, user, assistant or tool.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Message {
     pub role: String,
     pub content: String,
@@ -25,9 +25,13 @@ pub struct Message {
     /// For a past assistant response the engine remembers (`--keep-reasoning`): the tokens the
     /// model wrote, from `<think>` on. They take the place of the text sent back by the client.
     pub raw: Option<Vec<u32>>,
+    /// For a user message, the sounds given with it, before its text: for each, the number of
+    /// states the ear gave (models that listen; see `Family::hear`).
+    pub sounds: Vec<usize>,
 }
 
 /// A tool call: its name and its arguments (a JSON object, or `Null` for no arguments).
+#[derive(Clone)]
 pub struct Call {
     pub id: Option<String>,
     pub name: String,
@@ -62,7 +66,7 @@ impl Message {
             }
             calls.push(Call { id: call.get("id").str().map(String::from), name: f.get("name").str().unwrap_or("").into(), args, text });
         }
-        Ok(Message { role: role.into(), content: text_of(msg.get("content"))?, reasoning: text_of(reasoning)?, calls, call_id: msg.get("tool_call_id").str().map(String::from), raw: None })
+        Ok(Message { role: role.into(), content: text_of(msg.get("content"))?, reasoning: text_of(reasoning)?, calls, call_id: msg.get("tool_call_id").str().map(String::from), raw: None, sounds: Vec::new() })
     }
 }
 
@@ -134,6 +138,8 @@ pub trait Family {
     const CALL: &'static str;
     /// The reasoning efforts its chat template knows (`--reasoning`).
     const EFFORTS: &'static [&'static str];
+    /// The reasoning effort when none is asked for.
+    const EFFORT: &'static str = "high";
     /// True if its reads are saved to disk (`saved`).
     const SAVES: bool;
     fn gguf(&self) -> &Gguf;
@@ -147,6 +153,16 @@ pub trait Family {
     fn read(mem: &Self::Mem) -> &[u32];
     /// Where, in a prompt, the response begins as the model's memory holds it (`--keep-reasoning`).
     fn opening(tok: &Tokenizer, prompt: &[u32]) -> Option<usize>;
+    /// Listens to a sound file for the next user message: returns the number of states heard,
+    /// to be put in the message's `sounds`. Only the models that have an ear answer.
+    fn hear(&self, _mem: &mut Self::Mem, _sound: &std::path::Path) -> io::Result<usize> {
+        Err(io::Error::other("this model does not listen to sounds"))
+    }
+    /// Gets ready for a first spoken question while the user is still speaking: brings the
+    /// ear's weights into memory and reads `prefix`, the start every first prompt will have.
+    fn prepare(&self, _mem: &mut Self::Mem, _prefix: &[u32]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Family for Model {
@@ -431,6 +447,9 @@ pub struct Report {
     /// Copying from the conversation: tokens proposed, and those the model would have written itself.
     pub copied: usize,
     pub copied_right: usize,
+    /// Bytes of weights the products went through (`calc::weight_bytes`): while reading the
+    /// prompt, then while writing.
+    pub bytes: [u64; 2],
 }
 
 /// Number of prompt tokens that go through a layer together: enough to be fast, few enough
@@ -478,6 +497,8 @@ pub fn write(
     mut emit: impl FnMut(&str, bool) -> bool,
 ) -> io::Result<Report> {
     let start = Instant::now();
+    let mut trace = crate::cache::Trace::start(|| m.cache_stats().1);
+    let bytes_at_start = crate::calc::weight_bytes();
     let known = mem.tokens.len();
     // `fresh`: the read does not extend the conversation in memory; `fork`: where this prompt
     // leaves the saved read it resumes from.
@@ -531,11 +552,13 @@ pub fn write(
     // the fingerprint of the state generation starts from: two reads that leave the same memory have the same one
     let state = mem.last.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01b3));
     let before = m.cache_stats().1;
+    trace.read(mem.tokens.len() - from, || before);
 
     let ends = [tok.id("<|im_end|>"), tok.id("<|endoftext|>"), g_eos(m)];
     let think_end = tok.id("</think>");
     let mut thinking = r.effort != "off";
-    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, ended: false, passes: 0, tried: 0, right: 0, copied: 0, copied_right: 0 };
+    let bytes_read = crate::calc::weight_bytes();
+    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, ended: false, passes: 0, tried: 0, right: 0, copied: 0, copied_right: 0, bytes: [bytes_read - bytes_at_start, 0] };
     if gone {
         report.finish = "stop";
         return Ok(report);
@@ -635,13 +658,16 @@ pub fn write(
         }
         report.passes += 1;
         timed(|| "writing: rewind".into(), || m.keep(mem, kept))?;
+        trace.written(report.written, false, || m.cache_stats().1);
         if !on {
             report.finish = "stop";
         }
     }
     report.write_s = start.elapsed().as_secs_f64();
+    report.bytes[1] = crate::calc::weight_bytes() - bytes_read;
     let after = m.cache_stats().1;
     report.cache = after - before;
+    trace.written(report.written, true, || after);
     Ok(report)
 }
 

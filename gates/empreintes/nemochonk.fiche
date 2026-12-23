@@ -1,0 +1,9 @@
+# Fiche d'empreintes — NemoChonk-Nano-95B-A7B (MXFP4), version 0.7.0.
+# Lue par gates/batterie.sh. Sa porte propre, contre llama.cpp sur un texte imposé de
+# 3 175 mots, reste gates/n3_accord.sh (elle demande les références de build/n3_*).
+NOM="NemoChonk Nano 95B (MXFP4)"
+FICHIER=dl_nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+SOURCE="Hugging Face, mistralai/NemoChonk-Nano-95B-A7B-Preview : NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf, 53,38 Go"
+OPTIONS="--cache 2.5"
+BANC_150="d115ed7acedca14f 74a17b56f44620bc fbc0829f997da7b2 3ac2c310bc84d9ba"
+TIRAGE=oui

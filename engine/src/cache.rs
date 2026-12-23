@@ -43,6 +43,51 @@ impl std::ops::Add for Stats {
     }
 }
 
+/// With `QK_CACHE_TRACE=<file>`: what the cache saw while a prompt was read, then while its
+/// answer was written, added to that file. One line after the read, one every 25 tokens
+/// written, one at the end; each gives what it counts (`read` or `written`), the tokens so
+/// far, then the experts found in the cache and the experts read from the SSD since the start
+/// of that read or of that writing. Without the variable, nothing is done.
+pub struct Trace {
+    file: Option<std::fs::File>,
+    since: Stats,
+    lines: usize,
+}
+
+impl Trace {
+    /// At the start of an answer, before its prompt is read.
+    pub fn start(now: impl Fn() -> Stats) -> Trace {
+        let file = std::env::var_os("QK_CACHE_TRACE").and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
+        let since = if file.is_some() { now() } else { Stats::default() };
+        Trace { file, since, lines: 0 }
+    }
+
+    fn line(&mut self, what: &str, tokens: usize, now: Stats) {
+        let seen = now - self.since;
+        if let Some(file) = &mut self.file {
+            use std::io::Write;
+            let _ = writeln!(file, "{what}\t{tokens}\t{}\t{}", seen.hits, seen.misses);
+        }
+    }
+
+    /// Once the prompt is read: `tokens` had to be read. The writing is counted from here.
+    pub fn read(&mut self, tokens: usize, now: impl Fn() -> Stats) {
+        if self.file.is_some() {
+            let now = now();
+            self.line("read", tokens, now);
+            self.since = now;
+        }
+    }
+
+    /// After each pass of the writing: `tokens` written so far. `end`: the answer is over.
+    pub fn written(&mut self, tokens: usize, end: bool, now: impl Fn() -> Stats) {
+        if self.file.is_some() && (end || tokens / 25 > self.lines) {
+            self.lines = tokens / 25;
+            self.line("written", tokens, now());
+        }
+    }
+}
+
 struct Slot {
     key: Option<u32>,
     /// Last call in which the expert was used.

@@ -1,0 +1,11 @@
+fr
+Explique en détail, comme à un lycéen, comment fonctionne un moteur à quatre temps. Décris chaque temps, le rôle des soupapes, de la bougie et du vilebrequin, puis compare avec un moteur diesel.
+=====
+en
+Write a detailed essay on how vaccines train the immune system, covering innate and adaptive immunity, memory cells, and why booster doses are sometimes needed.
+=====
+code
+Write a complete Rust program that parses a CSV file given on the command line without any external crate, handles quoted fields and escaped quotes, and prints per-column statistics (count, min, max, mean) for numeric columns. Include unit tests.
+=====
+chat
+salut, j'ai un entretien demain pour un poste de dev backend et je stresse. tu peux me poser des questions comme un recruteur puis me donner les réponses attendues ? vas-y, fais-en une dizaine

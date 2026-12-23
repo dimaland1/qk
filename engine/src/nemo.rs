@@ -8,7 +8,7 @@
 //! the same with a feed-forward part: dense (4 layers), experts (28 layers) or nothing (8 layers).
 
 use crate::cache::{Cache, Stats};
-use crate::calc::{dots, each, each_chunk, l2_norm, par, par_map, rms_norm, round_bf16, round_f16, sigmoid, silu, softplus, timed, Mat, Q80};
+use crate::calc::{best, dots, each, each_chunk, l2_norm, par, par_map, rms_norm, round_bf16, round_f16, sigmoid, silu, softplus, timed, Mat, Q80};
 use crate::gguf::Val;
 use crate::kernels::{self, PACK};
 use crate::model::{output_stats, Trace};
@@ -35,6 +35,16 @@ const STEPS: usize = 3;
 const CLAMP: f32 = 16.0;
 /// Tokens whose experts are computed together: bounds the memory of the intermediate values.
 const MOE_BATCH: usize = 64;
+
+/// Over the batches of several tokens: the picks made, and the distinct experts they fell on.
+/// The gap between the two is what grouping the tokens of a batch by expert can share.
+static PICKS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The picks made in batches of several tokens, and the distinct experts they fell on.
+pub fn shared_picks() -> (u64, u64) {
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    (PICKS[0].load(relaxed), PICKS[1].load(relaxed))
+}
 
 /// What a layer is made of.
 #[derive(Clone, Copy)]
@@ -539,10 +549,7 @@ impl Nemo {
         }
         let best = par_map(n_tok, |t| {
             let r = &rank[t * n_exp..(t + 1) * n_exp];
-            let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &b| r[b].total_cmp(&r[a]).then(a.cmp(&b)));
-            order.truncate(used);
-            order
+            best((0..n_exp).collect(), used, |e| r[e])
         });
         let picks: Vec<usize> = best.into_iter().flatten().collect();
         let mut weights: Vec<f32> = picks.iter().enumerate().map(|(i, &e)| probs[i / used * n_exp + e]).collect();
@@ -575,6 +582,13 @@ impl Nemo {
         let batch = if tr.off { MOE_BATCH } else { n_tok };
         for from in (0..n_tok).step_by(batch) {
             let to = (from + batch).min(n_tok);
+            if to - from > 1 {
+                let mut distinct = r.picks[from * used..to * used].to_vec();
+                distinct.sort_unstable();
+                distinct.dedup();
+                PICKS[0].fetch_add(((to - from) * used) as u64, std::sync::atomic::Ordering::Relaxed);
+                PICKS[1].fetch_add(distinct.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let acts = par_map(to - from, |t| Q80::of(&r.latent[(from + t) * lat..][..lat]));
             let mut wide = timed(|| "experts: input (1 MXFP4 product per choice)".into(), || {
                 par((to - from) * used, |i| {
@@ -756,5 +770,33 @@ impl Nemo {
             }
         });
         Ok(stats.chunks_exact(3).map(|s| (s[0] as u32, s[1], s[2])).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After the normalization, each group has a zero mean and a variance of one.
+    #[test]
+    fn the_layer_norm_centres_and_scales() {
+        let mut x = vec![1.0f32, 2.0, 3.0, 4.0, -5.0, 0.0, 5.0, 10.0];
+        layer_norm(&mut x, 4, 0.0);
+        for g in x.chunks_exact(4) {
+            let mean = g.iter().sum::<f32>() / 4.0;
+            let var = g.iter().map(|a| a * a).sum::<f32>() / 4.0;
+            assert!(mean.abs() < 1e-6 && (var - 1.0).abs() < 1e-5, "mean {mean}, variance {var}");
+        }
+        // the first group has a mean of 2.5 and a variance of 1.25
+        assert!((x[0] + 1.5 / 1.25f32.sqrt()).abs() < 1e-6);
+    }
+
+    /// The feed-forward activation: nothing below zero, the value itself near zero, never above the bound.
+    #[test]
+    fn the_bounded_relu_is_cut_and_bounded() {
+        assert_eq!((bounded_relu(-3.0), bounded_relu(0.0)), (0.0, 0.0));
+        assert!((bounded_relu(CLAMP * 1e-3) - CLAMP * 1e-3).abs() < CLAMP * 1e-8);
+        assert!((bounded_relu(1.0) - (1.0 / CLAMP).tanh() * CLAMP).abs() < 1e-6);
+        assert!(bounded_relu(1e9) <= CLAMP && bounded_relu(1e9) > CLAMP * 0.999);
     }
 }

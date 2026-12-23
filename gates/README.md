@@ -63,6 +63,16 @@ Their results go to `build/`.
 | NemoChonk | `n4_8gio.sh` | gate N4: speed and memory under the 8 GiB cap |
 | NemoChonk | `n5_gabarit.py`, `n5_client.py`, `n5_opencode.sh` | gate N5: Mistral's chat template, the official OpenAI client, an agent task carried through by OpenCode |
 | NemoChonk | `n6_batterie.sh` | gate N6: the control battery of a version, for this model |
+| base | `s1_preuve.sh` | gate S1: today's engine gives what the frozen version 0.7.0 gave |
+| base | `s2_socle.sh`, `s2_contre_epreuve.py` | gate S2: the tests that need no model, then nine errors put in on purpose, each of which must turn a test red |
+| base | `batterie.sh`, `empreintes/` | gate S3: the one battery. Each model carries a sheet (`empreintes/<name>.fiche`: where its file is, where it comes from, what it must give); a model that is not on the disk is skipped, not failed |
+| base | `s4_oblitere.sh` | gate S4: the abliterated Qwen4 becomes the working Qwen4 (fingerprints taken twice, the MTP module tried with it, then the battery on its sheet) |
+| base | `s6_voix.sh` | gate S6: the voice gates (V-M4, V-M5, V-M6) before and after a change, compared byte for byte, sounds included |
+| base | `c1_cache.sh`, `c1_cache.py`, `cache/` | a measurement, not a gate: the share of experts found in the cache over a long conversation (one topic, twelve topics, a long document), read from the engine's `QK_CACHE_TRACE` |
+| Ming | `m6_plafond.sh` | the small Ming's memory under an imposed ceiling: a whole spoken exchange (listening, answer, voice) replayed free, then under 8, 6 and 4 GiB; same answers and same sound, byte for byte |
+| Candidate | `z1_entetes.py` | ZONOS3-Small read from its headers only (two small config files and the header of two weight files, no weights): layers, formats, shapes, the weight of one expert and of one step |
+| Curve | `c2_courbe.sh` | memory → speed: the speed protocol under a ceiling replayed at 8, 12, 16 and 24 GiB on NemoChonk and the working Qwen4, all the extra memory given to the expert cache; a size is skipped when the machine lacks the free memory |
+| Freeze | `g1_gel.sh` | the controls of a frozen version (0.8.1) on the working models: `batterie.sh`, then 3 speed trials under 8 GiB and 24 correctness tasks for the working Qwen4 (`p3_batterie.sh`) and for NemoChonk (`n6_batterie.sh`) |
 
 Phase 4 (the MTP module) has no file of its own: it is measured by `p2_protocole.sh` with the
 `--mtp` option, and by `p5_3.sh`. Gate N2 (the MXFP4 kernels) is `qk kernels`.

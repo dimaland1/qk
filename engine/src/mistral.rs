@@ -162,6 +162,8 @@ const READ_MOST: usize = 1024;
 /// previous response back in another form, reading resumes from that marker.
 pub fn write(m: &Nemo, tok: &Tokenizer, mem: &mut Memory, prompt: &[u32], r: &mut Settings, mut emit: impl FnMut(&str, bool) -> bool) -> io::Result<Report> {
     let start = Instant::now();
+    let mut trace = crate::cache::Trace::start(|| m.cache_stats().1);
+    let bytes_at_start = crate::calc::weight_bytes();
     let known = mem.tokens.len();
     if mem.last.is_empty() || known > prompt.len() || mem.tokens[..] != prompt[..known] {
         let at = mem.marked().filter(|&n| n <= prompt.len() && mem.tokens[..n] == prompt[..n]);
@@ -184,7 +186,9 @@ pub fn write(m: &Nemo, tok: &Tokenizer, mem: &mut Memory, prompt: &[u32], r: &mu
     let read_s = start.elapsed().as_secs_f64();
     let state = mem.last.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01b3));
     let before = m.cache_stats().1;
-    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, ended: false, passes: 0, tried: 0, right: 0, copied: 0, copied_right: 0 };
+    trace.read(mem.tokens.len() - from, || before);
+    let bytes_read = crate::calc::weight_bytes();
+    let mut report = Report { prompt: prompt.len(), read: mem.tokens.len() - from, state, written: 0, finish: "length", read_s, write_s: 0.0, cache: before, ended: false, passes: 0, tried: 0, right: 0, copied: 0, copied_right: 0, bytes: [bytes_read - bytes_at_start, 0] };
     if gone {
         report.finish = "stop";
         return Ok(report);
@@ -206,6 +210,7 @@ pub fn write(m: &Nemo, tok: &Tokenizer, mem: &mut Memory, prompt: &[u32], r: &mu
         m.read_more(mem, &[id], |_| ())?;
         report.written += 1;
         report.passes += 1;
+        trace.written(report.written, false, || m.cache_stats().1);
         // the model opens and closes its reasoning itself
         if Some(id) == think || Some(id) == think_end {
             thinking = Some(id) == think;
@@ -231,7 +236,9 @@ pub fn write(m: &Nemo, tok: &Tokenizer, mem: &mut Memory, prompt: &[u32], r: &mu
         }
     }
     report.write_s = start.elapsed().as_secs_f64();
+    report.bytes[1] = crate::calc::weight_bytes() - bytes_read;
     report.cache = m.cache_stats().1 - before;
+    trace.written(report.written, true, || m.cache_stats().1);
     Ok(report)
 }
 

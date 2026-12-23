@@ -7,7 +7,7 @@
 # Usage : ./gates/p3_batterie.sh [calcul] [tirage] [vitesse] [justesse]     (sans argument : les quatre)
 cd "$(dirname "$0")/.." || exit 1
 set -o pipefail
-M=dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+M=${QK_MODELE:-dl_huihui/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
 QK=engine/target/release/qk.exe
 (cd engine && cargo build --release --quiet) || exit 1
 RATES=""

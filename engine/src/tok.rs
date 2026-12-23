@@ -1,5 +1,7 @@
 //! Tokenization of text into vocabulary tokens, faithful to llama.cpp (b13435 for Qwen4,
-//! b13526 for NemoChonk): BPE vocabulary of type "gpt2", pre-tokenization "qwen4" or "tekken-num3".
+//! b13526 for NemoChonk): BPE vocabulary of type "gpt2", pre-tokenization "qwen4", "tekken-num3" or "ming"
+//! (Ming's own vocabulary file gives the same rules as Qwen4's, except that an accent written apart
+//! from its letter is punctuation, not a letter).
 //!
 //! Four steps, in llama.cpp's order:
 //! 1. isolate the special tokens (`<|im_start|>`…) that appear verbatim in the text;
@@ -34,6 +36,11 @@ fn flags(cpt: u32) -> u16 {
     let i = RANGES.partition_point(|r| r.0 <= cpt);
     let f = if i == 0 || cpt >= 0x110000 { 0x0001 } else { RANGES[i - 1].1 };
     if WHITESPACE.binary_search(&cpt).is_ok() { f | SPACE } else { f }
+}
+
+/// True for a letter or a number of any script, and for nothing else (no accent mark).
+pub fn letter_or_number(c: char) -> bool {
+    flags(c as u32) & (LETTER | NUMBER) != 0
 }
 
 /// Decodes UTF-8 as llama.cpp does: an invalid byte becomes U+FFFD and we advance by one byte.
@@ -91,7 +98,9 @@ fn encode(cpt: u32, out: &mut Vec<u8>) {
 ///
 /// Original expression:
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn split_qwen(cpts: &[u32]) -> Vec<usize> {
+fn split_qwen(cpts: &[u32], accents: bool) -> Vec<usize> {
+    // Ming: `\p{M}` is absent from its expression, an accent alone is punctuation
+    let letter = if accents { LETTER | ACCENT } else { LETTER };
     const OUT: u32 = u32::MAX;
     const CR: u32 = '\r' as u32;
     const LF: u32 = '\n' as u32;
@@ -125,9 +134,9 @@ fn split_qwen(cpts: &[u32]) -> Vec<usize> {
                 }
             }
             // an optional character, then letters and accents
-            if !(cpt == CR || cpt == LF || f & NUMBER != 0) && (f | fl_at(pos + 1)) & (LETTER | ACCENT) != 0 {
+            if !(cpt == CR || cpt == LF || f & NUMBER != 0) && (f | fl_at(pos + 1)) & letter != 0 {
                 pos += 1;
-                while fl_at(pos) & (LETTER | ACCENT) != 0 {
+                while fl_at(pos) & letter != 0 {
                     pos += 1;
                 }
                 break 'rule;
@@ -138,7 +147,7 @@ fn split_qwen(cpts: &[u32]) -> Vec<usize> {
                 break 'rule;
             }
             // an optional space, then punctuation, then line endings
-            let word = SPACE | LETTER | ACCENT | NUMBER;
+            let word = SPACE | letter | NUMBER;
             let mut f2 = if cpt == ' ' as u32 { fl_at(pos + 1) } else { f };
             if f2 & word == 0 {
                 pos += (cpt == ' ' as u32) as usize;
@@ -291,6 +300,9 @@ pub struct Tokenizer {
     control: Vec<bool>,
     /// True: Mistral's pre-tokenization ("tekken-num3") instead of Qwen4's.
     tekken: bool,
+    /// False for Ming: an accent written apart from its letter is punctuation, and a word is
+    /// always built by its merges.
+    accents: bool,
 }
 
 enum Frag {
@@ -309,10 +321,11 @@ impl Tokenizer {
     pub fn load(g: &Gguf) -> io::Result<Tokenizer> {
         // Frozen scope: only one vocabulary type is supported.
         let pre = g.str("tokenizer.ggml.pre")?;
-        if g.str("tokenizer.ggml.model")? != "gpt2" || !matches!(pre, "qwen4" | "tekken-num3") {
-            return Err(bad("unsupported vocabulary (expected: gpt2 with qwen4 or tekken-num3)"));
+        if g.str("tokenizer.ggml.model")? != "gpt2" || !matches!(pre, "qwen4" | "tekken-num3" | "ming") {
+            return Err(bad("unsupported vocabulary (expected: gpt2 with qwen4, tekken-num3 or ming)"));
         }
         let tekken = pre == "tekken-num3";
+        let accents = pre != "ming";
         let wants_bos = matches!(g.meta.get("tokenizer.ggml.add_bos_token"), Some(Val::B(true)));
         // Mistral's chat template writes the opening token itself: nothing is added here
         if wants_bos && !tekken {
@@ -358,7 +371,7 @@ impl Tokenizer {
                 extra += 1;
             }
         }
-        Ok(Tokenizer { tokens, ids, ranks, special, byte_cpt, control, tekken })
+        Ok(Tokenizer { tokens, ids, ranks, special, byte_cpt, control, tekken, accents })
     }
 
     /// Id of a token written exactly like this in the vocabulary (for special tokens).
@@ -436,7 +449,7 @@ impl Tokenizer {
         let cpts = decode(text);
         let (mut word, mut utf8, mut key) = (Vec::new(), Vec::new(), Vec::new());
         let mut start = 0;
-        for len in if self.tekken { split_tekken(&cpts) } else { split_qwen(&cpts) } {
+        for len in if self.tekken { split_tekken(&cpts) } else { split_qwen(&cpts, self.accents) } {
             // Rewriting of the word: each byte becomes a visible character.
             utf8.clear();
             word.clear();
@@ -461,8 +474,9 @@ impl Tokenizer {
 
     /// BPE merges of a word, in rank order.
     fn bpe(&self, word: &[u8], key: &mut Vec<u8>, out: &mut Vec<u32>) {
-        // Qwen4 and NemoChonk: a whole word present in the vocabulary is taken as is.
-        if let Some(&id) = self.ids.get(word) {
+        // Qwen4 and NemoChonk: a whole word present in the vocabulary is taken as is. Ming's
+        // vocabulary file asks for the merges alone (`ignore_merges` is false).
+        if let Some(&id) = self.ids.get(word).filter(|_| self.accents) {
             out.push(id);
             return;
         }

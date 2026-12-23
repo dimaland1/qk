@@ -1,0 +1,63 @@
+NemoChonk Nano 95B (MXFP4), cache de 2.5 Go, 250 mots par réponse
+session stable : finie (code 0)
+session change : finie (code 0)
+session document : finie (code 0)
+
+=== session stable : 12 questions ===
+question | mots lus | trouvés à la lecture | mots écrits | trouvés à l'écriture | dont les 25 premiers mots | dont la suite
+       1 |       33 |                0.0 % |         250 |               55.2 % |                    48.8 % |        55.9 %
+       2 |       19 |                1.3 % |         250 |               53.6 % |                    49.1 % |        54.1 %
+       3 |       26 |                1.3 % |         250 |               51.2 % |                    41.5 % |        52.2 %
+       4 |       20 |                1.3 % |         250 |               50.6 % |                    44.7 % |        51.2 %
+       5 |       21 |                1.6 % |         250 |               51.8 % |                    42.5 % |        52.8 %
+       6 |       19 |                1.0 % |         250 |               52.5 % |                    40.7 % |        53.8 %
+       7 |      269 |                0.6 % |         250 |               52.3 % |                    40.5 % |        53.7 %
+       8 |       21 |                2.1 % |         250 |               54.1 % |                    41.9 % |        55.5 %
+       9 |       20 |                1.3 % |         250 |               53.3 % |                    46.8 % |        54.0 %
+      10 |       18 |                1.7 % |         250 |               52.8 % |                    40.5 % |        54.1 %
+      11 |       20 |                2.4 % |         250 |               54.3 % |                    46.6 % |        55.2 %
+      12 |       22 |                0.9 % |         250 |               55.0 % |                    49.5 % |        55.6 %
+écriture, toute la session : 53.0 % ; questions 1 à 3 : 53.3 % ; les trois dernières : 54.0 %
+lecture, toute la session : 1.1 % (508 mots lus)
+
+=== session change : 12 questions ===
+question | mots lus | trouvés à la lecture | mots écrits | trouvés à l'écriture | dont les 25 premiers mots | dont la suite
+       1 |       33 |                0.0 % |         250 |               55.2 % |                    48.8 % |        55.9 %
+       2 |       20 |                1.0 % |         250 |               45.9 % |                    47.1 % |        45.8 %
+       3 |       22 |                1.2 % |         250 |               55.1 % |                    47.3 % |        56.0 %
+       4 |       17 |                1.2 % |         250 |               47.5 % |                    45.6 % |        47.7 %
+       5 |       17 |                1.7 % |         250 |               58.1 % |                    48.1 % |        59.2 %
+       6 |       18 |                2.5 % |         250 |               51.1 % |                    49.4 % |        51.3 %
+       7 |       25 |                0.8 % |         250 |               50.9 % |                    47.8 % |        51.3 %
+       8 |       19 |                0.8 % |         250 |               50.5 % |                    45.4 % |        51.1 %
+       9 |       14 |                1.1 % |         250 |               51.6 % |                    46.6 % |        52.1 %
+      10 |       22 |                1.2 % |         250 |               48.0 % |                    43.1 % |        48.6 %
+      11 |       19 |                1.2 % |         250 |               47.9 % |                    45.1 % |        48.2 %
+      12 |       13 |                1.2 % |         250 |               49.0 % |                    43.0 % |        49.7 %
+écriture, toute la session : 50.9 % ; questions 1 à 3 : 52.1 % ; les trois dernières : 48.3 %
+lecture, toute la session : 1.1 % (239 mots lus)
+
+=== session document : 4 questions ===
+question | mots lus | trouvés à la lecture | mots écrits | trouvés à l'écriture | dont les 25 premiers mots | dont la suite
+       1 |     2500 |                0.0 % |         250 |               45.4 % |                    47.4 % |        45.2 %
+       2 |       13 |                1.9 % |         250 |               43.6 % |                    47.8 % |        43.2 %
+       3 |       12 |                1.2 % |         250 |               42.1 % |                    49.4 % |        41.2 %
+       4 |       15 |                1.5 % |         250 |               40.3 % |                    46.1 % |        39.6 %
+écriture, toute la session : 42.8 % ; questions 1 à 3 : 43.7 % ; les trois dernières : 42.0 %
+lecture, toute la session : 0.2 % (2540 mots lus)
+
+=== côte à côte : experts trouvés à l'écriture, question par question ===
+question | sujet stable | sujet qui change | écart
+       1 |       55.2 % |           55.2 % |  +0.0
+       2 |       53.6 % |           45.9 % |  +7.7
+       3 |       51.2 % |           55.1 % |  -4.0
+       4 |       50.6 % |           47.5 % |  +3.0
+       5 |       51.8 % |           58.1 % |  -6.3
+       6 |       52.5 % |           51.1 % |  +1.4
+       7 |       52.3 % |           50.9 % |  +1.4
+       8 |       54.1 % |           50.5 % |  +3.6
+       9 |       53.3 % |           51.6 % |  +1.7
+      10 |       52.8 % |           48.0 % |  +4.7
+      11 |       54.3 % |           47.9 % |  +6.4
+      12 |       55.0 % |           49.0 % |  +6.0
+fin : 0

@@ -5,11 +5,12 @@
 An inference engine written from scratch in Rust, with no dependency at all, that runs large mixture-of-experts models on a PC **without a graphics card, in under 8 GB of RAM**:
 
 - **NemoChonk Nano 95B** from Mistral: 95 billion parameters, a 53.4 GB GGUF file (MXFP4), since version 0.7.0;
-- **Qwen4-35B-A3B**: 35 billion parameters, a 32.9 GB GGUF file (Q4_K_M).
+- **Qwen4-35B-A3B**: 35 billion parameters, a 32.9 GB GGUF file (Q4_K_M);
+- **Ming-3.0-audio-tiny** from inclusionAI, since version 0.8.1: you ask it a question aloud and it answers aloud. Its ears, its language model and its voice all run in qk.
 
 It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
 
-This is a learning project. Every number below was measured on one machine, by a script kept in this repository, against llama.cpp on the same machine.
+This is a learning project. Every number below was measured on one machine, by a script kept in this repository, against llama.cpp on the same machine (Ming is checked against its official program instead).
 
 ## Numbers
 
@@ -21,8 +22,8 @@ Machine: Ryzen 5 7600 (6 cores, AVX-512), 32 GB of DDR5-6000, NVMe SSD (Crucial 
 
 | | qk |
 |---|---|
-| Writing, tokens per second | **5.2** (5.19 to 5.20 over three runs) |
-| Peak memory | 7.34 GB |
+| Writing, tokens per second | **5.35** (5.33 to 5.36 over three runs, version 0.8.1) |
+| Peak memory | 7.36 GB |
 | Reading the prompt, tokens per second | 28 to 31 |
 
 - The file is 53.4 GB: 47.9 GB of experts (14,336 of them, 3.3 MB each) and a 5.4 GB trunk. On 28 of its 40 layers the model uses 10 experts out of 512 for each token. qk keeps the trunk and 2.5 GB of experts in memory, finds there 52 % of the experts a token asks for, and reads the others from the SSD: 135 experts, 452 MB per token. A token costs 187 ms, 67 of them spent waiting for the SSD.
@@ -33,7 +34,7 @@ Machine: Ryzen 5 7600 (6 cores, AVX-512), 32 GB of DDR5-6000, NVMe SSD (Crucial 
 
 ### Qwen4-35B-A3B
 
-Same model file for both engines. llama.cpp is build b13435, driven through its library, without the MTP module.
+Same model file for both engines. llama.cpp is build b13435, driven through its library, without the MTP module. These tables were measured on version 0.7.0.
 
 **Under an 8 GiB memory cap** (hard limit on the process, and the rest of the machine's memory locked by another program so the file cache cannot help):
 
@@ -56,16 +57,36 @@ The rest:
 - With the MTP module the text is identical, token for token, to the text without it: the module only proposes, the model checks.
 - A single executable of about 1.4 MB, no external library, about 9,500 lines of Rust plus generated Unicode tables.
 - The official OpenAI client talks to it unmodified, and OpenCode carries agent tasks through (read files, write files, run commands).
+- Since version 0.8.1 the control battery runs on a second file of this model: the abliterated variant published by huihui-ai, quantized by Unsloth (UD-Q4_K_M, 35.2 GB, experts in Q4_K, Q5_K, Q6_K and IQ4_XS mixed from one layer to the next). Under the same 8 GiB cap: 9.92 tokens per second over three runs (9.90 to 9.95), 6.91 GB at most. It is slower than the file above because its experts are heavier.
+
+### Ming-3.0-audio-tiny: a spoken question, a spoken answer
+
+The model comes as 17.8 GB of original files; `qk convert` turns them into one GGUF file with the experts on 4 bits. Its voice (the `talker` directory published with the model, 3 GB) is converted the same way, to 8 bits by default.
+
+A whole spoken exchange, three questions recorded at a microphone and given as sound files: the engine listens, writes its answer and says it into a sound file. Replayed four times with the same sampling, under a cap that Windows sets on the process:
+
+| Cap | Setting | Peak memory | Answers and sound |
+|---|---|---|---|
+| none | default (4 GB expert cache) | 6.95 GiB | the reference |
+| **8 GiB** | default | 6.95 GiB | the same, byte for byte |
+| 6 GiB | `--cache 1` | 4.65 GiB | the same, byte for byte |
+| 4 GiB | cache at its minimum | 3.87 GiB | the same, byte for byte |
+
+- Checked against the official program on an imposed text of 3,740 positions: same top token 91.68 % of the time; perplexity 5.7640 against 5.6803 (+1.47 %). The gap includes qk's rounding of the experts to 4 bits.
+- It writes 13 to 26 tokens per second with the default cache, 7.6 under the 4 GiB cap, where no expert stays in memory (measured with the PC in use).
+- The voice takes 0.8 to 1.0 s of computing per second of sound once loaded: real time, with no margin, on this processor. A voice file on 4 bits is about 10 % slower than the 8-bit one and takes 0.56 GiB of memory instead of 0.99.
+- On a long text said in 114 pieces: none said twice, none cut (`gates/vm6_arret.sh`).
 
 ## Limits
 
 Read these before you try it:
 
 - **Windows only**, and the fast kernels need **AVX-512 with VNNI** (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without AVX-512 it falls back on a simple computation, correct but slow.
-- **Two models**: Qwen4-35B-A3B (Q4_K_M) and NemoChonk Nano 95B (MXFP4). It is not a general GGUF runner. For Qwen4, experts may also be in Q5_K, Q6_K or IQ4_XS, which is what the Unsloth quantization of the same model mixes (`gates/e5_formats.sh`); these three formats and MXFP4 have an AVX-512 kernel only, a processor without it falls back to the reference computation.
+- **Three models**: Qwen4-35B-A3B (Q4_K_M), NemoChonk Nano 95B (MXFP4) and Ming-3.0-audio-tiny (converted by `qk convert`). It is not a general GGUF runner. For Qwen4, experts may also be in Q5_K, Q6_K or IQ4_XS, which is what the Unsloth quantization of the same model mixes (`gates/e5_formats.sh`); these three formats and MXFP4 have an AVX-512 kernel only, a processor without it falls back to the reference computation.
 - **Reading a prompt is slow**: 35 to 40 tokens per second for Qwen4, against 66 for llama.cpp, and 28 to 31 for NemoChonk. An agent's first message (thousands of tokens of instructions and tools) therefore waits: for Qwen4, 76 s with the OpenCode setting recommended below, more than 6 minutes without it. For Qwen4 the engine saves that read to disk, so it is paid once (see below).
 - **NemoChonk is behind Qwen4 on three points**: its reads are not saved to disk yet, so OpenCode's own first message (10,222 tokens) waits 334 s after every engine start; its MTP module is not supported (3.5 GB, it would not fit under 8 GB with the rest); and its chat template has no "reasoning off" (`low` is the lowest level). Its memory also grows with the conversation: 7.9 GB at 10,500 tokens with the 2.5 GB cache.
 - **In an agent loop, the engine reads its own previous answer again** when the client sends it back without its reasoning. After writing a 3,000-token file, the next step waits about 95 s before it starts. The `--keep-reasoning` option below avoids it, at the price of a conversation that keeps the reasoning.
+- **Ming's spoken exchange is a first version.** Listening is slower than real time (a 4 s question is heard in 5.3 s). At the first turn, about 17 s pass between the end of the question and the start of the voice, voice loading included (measured once). There is no end-of-speech detection: the Enter key starts and stops the recording. The intonation changes from one piece of the answer to the next. Only a short exchange was measured for memory, and Ming is used from the terminal, not through the API.
 - Three speed thresholds I had set myself were not reached (they are listed with the others below).
 - One request at a time. No images, no constrained outputs (`response_format`), no forced tool (`tool_choice` other than `none`: the model decides).
 
@@ -81,6 +102,13 @@ cargo build --release
 The executable is `engine/target/release/qk.exe`.
 
 The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others. NemoChonk is one file, `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, published by ggml-org on Hugging Face.
+
+Ming comes from `inclusionAI/Ming-3.0-audio-tiny` on Hugging Face, as original files that qk converts once:
+
+```
+qk convert <Ming model directory> <ming.gguf>
+qk convert <talker directory> <voice.gguf> q8
+```
 
 ## Use
 
@@ -99,6 +127,8 @@ qk serve <model.gguf>
 Common options: `--saved <dir>|off` (where the server keeps its saved reads, see below), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <GB>` for the memory given to the expert cache (4 by default; the engine takes about 3 GB more) and `--threads <N>` for the number of compute threads (one per core by default).
 
 NemoChonk under 8 GB: `qk serve <NemoChonk.gguf> --cache 2.5`. Its reasoning levels are `low`, `high` and `max`, and its name in the API is `nemochonk-nano-95b-a7b`. The options of the next four paragraphs and the saved reads are for Qwen4, except `--keep-reasoning`, which works with both.
+
+Talking with Ming: `qk chat <ming.gguf> --mic --speak <voice.gguf>`. Press Enter, speak, press Enter again; the answer is written, then said piece by piece, each piece played as soon as it is made (`q` to leave). Without `--mic` you type the question and it answers aloud. `--language fr` sets the language of the voice, `--sound <answer.wav>` also writes the answer to a file, `--silent` plays nothing. `qk speak <voice.gguf> <sound.wav> <text>` says a text into a file.
 
 Several tokens per pass: `--mtp <module.gguf>` joins the model's MTP module. The module proposes the next tokens, the model checks them in the same pass and keeps only those it would have written itself. Settings: `--ahead <N>` (tokens proposed per pass, 2 by default; 0 to propose none), `--sure <P>` (propose only when the module is at least this sure, 0.7 by default), `--shortlist <N>` (the module scores only its N best tokens, 256 by default; 0 for the whole vocabulary).
 
@@ -183,10 +213,19 @@ Two worksites followed, with their own gates:
 |---|---|---|
 | Experimental ideas (`e` files) | reading ahead, copying from the conversation, routing toward the cache, keeping the reasoning, three more expert formats | each one measured (see the options above); all are off by default |
 | NemoChonk (`n` files) | a 95-billion-parameter model under 8 GB | 6 gates: tokenizer (1,227 texts split identically), MXFP4 kernels (0 difference with the simple computation), agreement with llama.cpp b13526, the 8 GiB protocol, chat, API and OpenCode, and the control battery. One item of the plan was left out: the model's MTP module |
+| Ming (`m` and `vm` files) | a model that listens and speaks, under 8 GB | the language model against the official program on an imposed text, the listening side, then the voice in six gates (each stage against the official program, then speed, 8-bit and 4-bit voice files, the end of a sentence), and the whole spoken exchange under a memory cap |
+| Common base (`s` files) | one engine for three models, not a Qwen4 engine with additions | 6 gates: the shared computation proven with no model on disk (9 planted errors out of 9 caught), one record sheet of expected outputs per model, and a single battery, `./gates/batterie.sh`, that checks whichever models are present |
 
-Each frozen version passes a control battery (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`, and `./gates/n6_batterie.sh` for NemoChonk): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
+Each frozen version passes a control battery (`./gates/batterie.sh` since version 0.8.1, with `./gates/p3_batterie.sh` and `./gates/n6_batterie.sh` for speed and for the checkable tasks; `./gates/p5_3.sh` before that): bit-identical computation, same sampling hence same answer whatever the settings (threads, cache size, kernel), stable speed over three runs, and 8 checkable tasks (Rust code compiled and tested, questions about real files) passed on 3 samplings.
 
-The numbers at the top of this page are those of version 0.7.0, the code in this repository, which passed the whole battery on December 21, 2026.
+The code in this repository is version 0.8.1, which passed its battery on December 23, 2026 (`./gates/g1_gel.sh`):
+
+- the engine's 29 tests; every fast kernel against the simple computation: 10,243,476 results compared, 0 different;
+- each model present returns the outputs written in its record sheet, and the same answer under 8 different settings (threads, cache size, kernel); Ming agrees with its official program as above;
+- NemoChonk under the 8 GiB cap: 5.35 tokens/s over three runs (5.33 to 5.36), 7.36 GB at most, same outputs at the three runs; 24 checkable tasks right out of 24;
+- Qwen4, on the abliterated file described above, under the 8 GiB cap: 9.92 tokens/s over three runs (9.90 to 9.95), 6.91 GB at most; 23 checkable tasks right out of 24 (the one miss is an answer cut by the token limit).
+
+The original Qwen4 file was not on the test machine any more for version 0.8.1: its numbers at the top of this page, the comparisons with llama.cpp and the two lists below are those of version 0.7.0, which passed the whole battery on December 21, 2026.
 
 Qwen4-35B-A3B:
 
@@ -215,10 +254,10 @@ NemoChonk Nano 95B (`./gates/n6_batterie.sh`):
 | Path | Content |
 |---|---|
 | `engine/` | the `qk` engine, in Rust: the only part you need to build and run it |
-| `gates/` | the scripts that check and measure the engine, one prefix per phase (`p0_` to `p5_`), `e` for the experimental ideas and `n` for NemoChonk; see [gates/README.md](gates/README.md) |
+| `gates/` | the scripts that check and measure the engine, one prefix per phase (`p0_` to `p5_`), `e` for the experimental ideas, `n` for NemoChonk, `m` and `vm` for Ming and its voice, `s` for the common base; see [gates/README.md](gates/README.md) |
 | `prototypes/` | first attempts at compute kernels in C (AVX2, AVX-512), written before the engine; see [prototypes/README.md](prototypes/README.md) |
 
-The engine's code, comments and messages are in English. The gate scripts are my workshop: their names, comments and output are in French. They are run from the repository root (`./gates/p5_3.sh exact`) and expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`; the NemoChonk gates expect llama.cpp b13526 in `dl_llamacpp_b13526/` and the model in `dl_nemochonk/`.
+The engine's code, comments and messages are in English. The gate scripts are my workshop: their names, comments and output are in French. They are run from the repository root (`./gates/p5_3.sh exact`) and expect llama.cpp b13435 in `dl_llamacpp/` and the model in `dl_qwen4/`; the NemoChonk gates expect llama.cpp b13526 in `dl_llamacpp_b13526/` and the model in `dl_nemochonk/`. Since version 0.8.1 each model's file and expected outputs are written in a record sheet under `gates/empreintes/`, and the Ming gates that replay the official program expect its Python in the `QK_MING_PYTHON` variable.
 
 ## License
 

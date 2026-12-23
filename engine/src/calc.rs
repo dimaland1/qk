@@ -12,6 +12,19 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// Bytes of weights the products have gone through since the start. A matrix counts once per
+/// product, whatever the number of activation vectors it serves: it is what memory has to
+/// deliver, not what the processor has to compute.
+static WEIGHT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn weight_bytes() -> u64 {
+    WEIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn went_through(bytes: usize) {
+    WEIGHT_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Per-operation timers, filled only if `profile_on` was called (`qk bench`).
 static PROFILE: Mutex<Option<BTreeMap<String, (f64, u64)>>> = Mutex::new(None);
 
@@ -57,9 +70,11 @@ pub struct Mat {
     rows: usize,
     /// Weights already received (`push`).
     filled: usize,
-    /// True: the file holds Q4_0 (one nibble per weight), stored here as Q8_0. This is
-    /// exact: weight = scale × (nibble − 8), and the integer fits in 8 bits.
-    nibbles: bool,
+    /// True: the activations enter the product as they are. By default those meeting BF16
+    /// weights are first rounded to 16 bits, as llama.cpp does (the models compared with it).
+    exact: bool,
+    /// True: the sums of the products are made in single precision (`single`).
+    single: bool,
     w: Weights,
 }
 
@@ -71,6 +86,24 @@ enum Weights {
     Bf16(Vec<u16>),
     /// Q8_0: per block of 32 weights, a scale `d` (16-bit float) and 32 integers `q`.
     Q8 { d: Vec<u16>, q: Vec<i8> },
+    /// Q4_0: as Q8_0, each integer (−8 … 7) kept on 4 bits, plus 8: two per byte, low half
+    /// first, in the order of the Q8_0 layout. They are unfolded to one per byte a tile at a
+    /// time, right before the Q8_0 kernel: the same products, half the memory to go through.
+    Q4 { d: Vec<u16>, q: Vec<u8> },
+}
+
+/// Unfolds integers kept on 4 bits (`Weights::Q4`) to one per byte. An AVX-512 version was
+/// tried and measured no faster on the voice: this loop is not what costs.
+fn unfold(packed: &[u8], wide: &mut [i8]) {
+    for (two, &b) in wide.chunks_exact_mut(2).zip(packed) {
+        two[0] = (b & 0xF) as i8 - 8;
+        two[1] = (b >> 4) as i8 - 8;
+    }
+}
+
+/// Folds integers of −8 … 7 two per byte (`Weights::Q4`).
+fn fold(wide: &[i8]) -> Vec<u8> {
+    wide.chunks_exact(2).map(|two| (two[0] + 8) as u8 | ((two[1] + 8) as u8) << 4).collect()
 }
 
 /// An expert matrix read as is from the file, in one of the formats of `Packed`. The usual
@@ -160,6 +193,7 @@ impl PackedMat<'_> {
         let per_row = self.cols / 256 * self.kind.block();
         let mut out = vec![0f32; to - from];
         let raw = &self.raw[from * per_row..to * per_row];
+        went_through(raw.len());
         match self.kind {
             Packed::Q4K => kernel().q4k(raw, &x.q, &x.sums, &x.d, &mut out),
             Packed::Q40 => kernel().q40(raw, &x.q, &x.sums, &x.d, &mut out),
@@ -167,8 +201,28 @@ impl PackedMat<'_> {
             Packed::Q6K => kernel().q6k(raw, &x.q, &x.sums, &x.d, &mut out),
             Packed::Iq4Xs => kernel().iq4xs(raw, &x.q, &x.sums, &x.d, &mut out),
             Packed::Mxfp4 => panic!("MXFP4 weights take Q8_0 activations (mul_q80)"),
+            Packed::Bf16 => panic!("BF16 experts take unrounded activations (mul_bf16)"),
         }
         out
+    }
+
+    /// The product of unrounded 16-bit weights by unrounded activations: the checking path,
+    /// written plainly (16 partial sums per row, in single precision).
+    pub fn mul_bf16(&self, x: &[f32]) -> Vec<f32> {
+        assert!(self.kind == Packed::Bf16 && x.len() == self.cols, "mul_bf16: BF16 weights expected");
+        went_through(self.raw.len());
+        self.raw
+            .chunks_exact(self.cols * 2)
+            .map(|row| {
+                let mut acc = [0f32; 16];
+                for (w, x) in row.chunks_exact(32).zip(x.chunks_exact(16)) {
+                    for j in 0..16 {
+                        acc[j] += f32::from_bits((u16::from_le_bytes([w[2 * j], w[2 * j + 1]]) as u32) << 16) * x[j];
+                    }
+                }
+                acc.iter().sum()
+            })
+            .collect()
     }
 
     /// Outputs `from..to` of the product of MXFP4 weights by activations rounded to Q8_0.
@@ -176,6 +230,7 @@ impl PackedMat<'_> {
         assert!(self.kind == Packed::Mxfp4, "mul_q80: MXFP4 weights expected");
         let per_row = self.cols / 256 * self.kind.block();
         let mut out = vec![0f32; to - from];
+        went_through((to - from) * per_row);
         kernel().mxfp4(&self.raw[from * per_row..to * per_row], &x.q, &x.d, &mut out);
         out
     }
@@ -186,6 +241,7 @@ impl PackedMat<'_> {
             return xs.iter().flat_map(|x| self.mul(x, from, to)).collect();
         }
         let per_row = self.cols / 256 * Q4K_BLOCK;
+        went_through((to - from) * per_row);
         let mut out = vec![0f32; (to - from) * xs.len()];
         let all: Vec<(&[i8], &[i16], &[f32])> = xs.iter().map(|x| (&x.q[..], &x.sums[..], &x.d[..])).collect();
         kernel().q4k_many(&self.raw[from * per_row..to * per_row], &all, &mut out);
@@ -193,8 +249,25 @@ impl PackedMat<'_> {
     }
 }
 
+/// A block of 32 weights rounded to Q8_0, as `quantize_row_q8_0` does: the scale (the largest
+/// magnitude / 127, kept on 16 bits) and 32 integers.
+pub fn q8_0(block: &[f32; 32]) -> (u16, [i8; 32]) {
+    let d = block.iter().fold(0f32, |m, a| m.max(a.abs())) / 127.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    (to_f16(d), block.map(|a| (a * id).round() as i8))
+}
+
+/// A block of 32 weights rounded to Q4_0, as `quantize_row_q4_0` does: the weight of largest
+/// magnitude becomes −8 and gives the scale; the others are rounded to −8 … 7.
+pub fn q4_0(block: &[f32; 32]) -> (u16, [i8; 32]) {
+    let top = block.iter().fold(0f32, |m, &a| if a.abs() > m.abs() { a } else { m });
+    let d = top / -8.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    (to_f16(d), block.map(|a| ((a * id + 8.5) as i32).clamp(0, 15) as i8 - 8))
+}
+
 /// 32-bit float → IEEE 16-bit, rounded to nearest (ties to even).
-fn to_f16(x: f32) -> u16 {
+pub fn to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = (b >> 16 & 0x8000) as u16;
     let exp = (b >> 23 & 0xFF) as i32;
@@ -239,6 +312,8 @@ pub fn round_bf16(x: f32) -> f32 {
 /// integers per block, like `quantize_row_q8_0`).
 enum Act {
     F(Vec<f64>),
+    /// As they are, for the single-precision sums.
+    S(Vec<f32>),
     /// `up`: the integers `q` shifted by 128, for the multi-vector kernel.
     Q8 { d: Vec<f32>, q: Vec<i8>, up: Vec<u8> },
 }
@@ -256,11 +331,61 @@ impl Mat {
         } / cols;
         let padded = rows.next_multiple_of(PACK);
         let w = match kind {
-            "Q8_0" | "Q4_0" => Weights::Q8 { d: vec![0; padded * cols / 32], q: vec![0; padded * cols] },
+            "Q8_0" => Weights::Q8 { d: vec![0; padded * cols / 32], q: vec![0; padded * cols] },
+            // 0x88: two integers of zero
+            "Q4_0" => Weights::Q4 { d: vec![0; padded * cols / 32], q: vec![0x88; padded * cols / 2] },
             "BF16" => Weights::Bf16(vec![0; padded * cols]),
             _ => Weights::Float(vec![0.0; padded * cols]),
         };
-        Ok(Mat { cols, rows, filled: 0, nibbles: kind == "Q4_0", w })
+        Ok(Mat { cols, rows, filled: 0, exact: false, single: false, w })
+    }
+
+    /// The same matrix, whose products no longer round the activations (see `exact`).
+    pub fn exact(mut self) -> Mat {
+        self.exact = true;
+        self
+    }
+
+    /// The same matrix, whose products add up in single precision instead of double: half
+    /// the work, and results that differ from the exact ones by a few millionths. For BF16
+    /// weights only, and for models nobody compares bit for bit (the voice).
+    pub fn single(mut self) -> Mat {
+        self.single = matches!(self.w, Weights::Bf16(_));
+        self
+    }
+
+    /// The same matrix with its 16-bit weights rounded when loaded: to Q8_0 (`bits` 8, see
+    /// `q8_0`), or to Q4_0 (`bits` 4, see `q4_0`). A matrix whose rows are not a whole
+    /// number of blocks of 32, or that is not BF16, is left as it is.
+    pub fn rounded(self, bits: u8) -> Mat {
+        let Weights::Bf16(w) = &self.w else { return self };
+        let (cols, nb) = (self.cols, self.cols / 32);
+        if cols % 32 != 0 {
+            return self;
+        }
+        let packs = w.len() / cols / PACK;
+        // one pack of 16 rows at a time: its scales [nb × 16], its integers [nb × 8 × 64]
+        let done = par_map(packs, |pack| {
+            let (mut d, mut q) = (vec![0u16; nb * PACK], vec![0i8; nb * 512]);
+            for k in 0..nb {
+                for line in 0..PACK {
+                    let block: [f32; 32] = std::array::from_fn(|c| f32::from_bits((w[(pack * cols + k * 32 + c) * PACK + line] as u32) << 16));
+                    let (scale, ints) = if bits == 4 { q4_0(&block) } else { q8_0(&block) };
+                    d[k * PACK + line] = scale;
+                    for (c, v) in ints.into_iter().enumerate() {
+                        q[(k * 8 + c / 4) * 64 + line * 4 + c % 4] = v;
+                    }
+                }
+            }
+            (d, q)
+        });
+        let (mut d, mut q) = (Vec::with_capacity(packs * nb * PACK), Vec::with_capacity(packs * nb * 512));
+        for (dd, qq) in done {
+            d.extend(dd);
+            q.extend(qq);
+        }
+        let w = if bits == 4 { Weights::Q4 { d, q: fold(&q) } } else { Weights::Q8 { d, q } };
+        Mat { w, single: false, ..self }
     }
 
     /// Adds a chunk of weights read from the file (a whole number of blocks), storing it
@@ -284,26 +409,36 @@ impl Mat {
             }
             Weights::Q8 { d, q } => {
                 let nb = cols / 32;
-                let per = if self.nibbles { 18 } else { 34 };
-                for (i, b) in piece.chunks_exact(per).enumerate() {
+                for (i, b) in piece.chunks_exact(34).enumerate() {
                     let block = self.filled / 32 + i;
                     let (row, k) = (block / nb, block % nb);
                     let at = row / PACK * nb + k;
                     d[at * PACK + row % PACK] = u16::from_le_bytes([b[0], b[1]]);
                     let mut vals = [0i8; 32];
-                    if self.nibbles {
-                        for (j, &v) in b[2..].iter().enumerate() {
-                            vals[j] = (v & 0xF) as i8 - 8;
-                            vals[j + 16] = (v >> 4) as i8 - 8;
-                        }
-                    } else {
-                        vals.iter_mut().zip(&b[2..]).for_each(|(o, &v)| *o = v as i8);
-                    }
+                    vals.iter_mut().zip(&b[2..]).for_each(|(o, &v)| *o = v as i8);
                     for (g, four) in vals.chunks_exact(4).enumerate() {
                         q[(at * 8 + g) * 64 + row % PACK * 4..][..4].copy_from_slice(four);
                     }
                 }
-                self.filled += piece.len() / per * 32;
+                self.filled += piece.len() / 34 * 32;
+            }
+            Weights::Q4 { d, q } => {
+                // the file gives, per block of 32 weights, the low halves of 16 bytes for the
+                // first 16 weights and the high halves for the next 16
+                let nb = cols / 32;
+                for (i, b) in piece.chunks_exact(18).enumerate() {
+                    let block = self.filled / 32 + i;
+                    let (row, k) = (block / nb, block % nb);
+                    let at = row / PACK * nb + k;
+                    d[at * PACK + row % PACK] = u16::from_le_bytes([b[0], b[1]]);
+                    let val = |c: usize| if c < 16 { b[2 + c] & 0xF } else { b[2 + c - 16] >> 4 };
+                    for g in 0..8 {
+                        let to = ((at * 8 + g) * 64 + row % PACK * 4) / 2;
+                        q[to] = val(g * 4) | val(g * 4 + 1) << 4;
+                        q[to + 1] = val(g * 4 + 2) | val(g * 4 + 3) << 4;
+                    }
+                }
+                self.filled += piece.len() / 18 * 32;
             }
         }
     }
@@ -312,12 +447,18 @@ impl Mat {
         self.rows
     }
 
+    /// How many values a vector it multiplies holds.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
     /// Number of `touch` steps to cover the whole matrix.
     pub fn touch_steps(&self) -> usize {
         let bytes = match &self.w {
             Weights::Float(w) => w.len() * 4,
             Weights::Bf16(w) => w.len() * 2,
             Weights::Q8 { d, q } => q.len() + d.len() * 2,
+            Weights::Q4 { d, q } => q.len() + d.len() * 2,
         };
         bytes.div_ceil(TOUCH_STEP)
     }
@@ -334,6 +475,10 @@ impl Mat {
                 skim(q, step, parts, |&v| v as u64);
                 skim(d, step, parts, |&v| v as u64);
             }
+            Weights::Q4 { d, q } => {
+                skim(q, step, parts, |&v| v as u64);
+                skim(d, step, parts, |&v| v as u64);
+            }
         }
         TOUCH_STEP
     }
@@ -343,6 +488,7 @@ impl Mat {
             Weights::Float(_) => "F32",
             Weights::Bf16(_) => "BF16",
             Weights::Q8 { .. } => "Q8_0",
+            Weights::Q4 { .. } => "Q4_0",
         }
     }
 
@@ -358,13 +504,26 @@ impl Mat {
     fn mul_plain(&self, x: &[f32]) -> Vec<f32> {
         let (cols, rows) = (self.cols, self.rows);
         let n = x.len() / cols;
-        let acts = par_map(n, |i| self.prepare(&x[i * cols..(i + 1) * cols]));
+        let acts = match self.single {
+            true => x.chunks_exact(cols).map(|v| Act::S(v.to_vec())).collect(),
+            false => par_map(n, |i| self.prepare(&x[i * cols..(i + 1) * cols])),
+        };
         let packs = rows.div_ceil(PACK);
         let pack_bytes = cols * PACK * if matches!(self.w, Weights::Float(_)) { 4 } else if matches!(self.w, Weights::Bf16(_)) { 2 } else { 1 };
+        // the Q8_0 scales (2 bytes per 32 weights) go through with their weights; Q4_0 weights
+        // are half a byte each (`pack_bytes`, which sizes the tiles, is their size once unfolded)
+        went_through(match self.w {
+            Weights::Q8 { .. } => packs * (pack_bytes + pack_bytes / 16),
+            Weights::Q4 { .. } => packs * (pack_bytes / 2 + pack_bytes / 16),
+            _ => packs * pack_bytes,
+        });
         // a single vector: as many parts as threads, without going below 128 KiB of weights
         let tile = if n == 1 { packs.div_ceil(cores() * 2).max((128 << 10) / pack_bytes) } else { (96 << 10) / pack_bytes };
-        let tile = tile.max(1);
-        let group = 32;
+        // single precision: tiles the kernel takes whole (it does 4 packs at once for 1 or 2 vectors, 2 otherwise)
+        let (tile, group) = match self.single {
+            true => (if n <= 2 { 8 } else { 2 }, 24),
+            false => (tile.max(1), 32),
+        };
         let (tiles, groups) = (packs.div_ceil(tile), n.div_ceil(group));
         let done = par_map(tiles * groups, |t| {
             let (from, to) = (t / groups * tile, ((t / groups + 1) * tile).min(packs));
@@ -389,8 +548,9 @@ impl Mat {
     fn prepare(&self, v: &[f32]) -> Act {
         match self.w {
             Weights::Float(_) => Act::F(v.iter().map(|&a| a as f64).collect()),
+            Weights::Bf16(_) if self.exact => Act::F(v.iter().map(|&a| a as f64).collect()),
             Weights::Bf16(_) => Act::F(v.iter().map(|&a| round_bf16(a) as f64).collect()),
-            Weights::Q8 { .. } => {
+            Weights::Q8 { .. } | Weights::Q4 { .. } => {
                 let Q80 { d, q } = Q80::of(v);
                 let up = q.iter().map(|&v| v as u8 ^ 0x80).collect();
                 Act::Q8 { d, q, up }
@@ -399,8 +559,10 @@ impl Mat {
     }
 
     /// The outputs of just a few rows, in the order of `rows`: for those rows, the
-    /// same bits as `mul` (same kernel, on each row's pack). Q8_0 weights.
+    /// same bits as `mul` (same kernel, on each row's pack). Not written for the
+    /// single-precision sums (`single`), which go through another kernel.
     pub fn mul_rows(&self, x: &[f32], rows: &[u32]) -> Vec<f32> {
+        assert!(!self.single, "mul_rows: not written for single-precision sums");
         let act = self.prepare(x);
         const STEP: usize = 8;
         par(rows.len().div_ceil(STEP), |c| {
@@ -472,6 +634,19 @@ impl Mat {
                     .collect();
                 kernel().q8_many(&q[from * cols * PACK..to * cols * PACK], &d[from * cols / 32 * PACK..to * cols / 32 * PACK], &xs, out)
             }
+            Weights::Q4 { d, q } if acts.len() > 1 => {
+                let xs: Vec<(&[u8], &[f32])> = acts
+                    .iter()
+                    .map(|a| if let Act::Q8 { d, up, .. } = a { (&up[..], &d[..]) } else { unreachable!("activations prepared for another format") })
+                    .collect();
+                let mut wide = vec![0i8; (to - from) * cols * PACK];
+                unfold(&q[from * cols * PACK / 2..to * cols * PACK / 2], &mut wide);
+                kernel().q8_many(&wide, &d[from * cols / 32 * PACK..to * cols / 32 * PACK], &xs, out)
+            }
+            Weights::Bf16(w) if self.single => {
+                let xs: Vec<&[f32]> = acts.iter().map(|a| if let Act::S(x) = a { &x[..] } else { unreachable!("activations prepared for another format") }).collect();
+                kernel().bf16_single(&w[from * cols * PACK..to * cols * PACK], &xs, out)
+            }
             Weights::Float(w) if acts.len() > 1 => kernel().f32_many(&w[from * cols * PACK..to * cols * PACK], &floats(), out),
             Weights::Bf16(w) if acts.len() > 1 => kernel().bf16_many(&w[from * cols * PACK..to * cols * PACK], &floats(), out),
             _ => out.chunks_exact_mut((to - from) * PACK).zip(acts).for_each(|(o, act)| self.packs(act, from, to, o)),
@@ -486,6 +661,17 @@ impl Mat {
             (Weights::Bf16(w), Act::F(x)) => kernel().bf16(&w[from * cols * PACK..to * cols * PACK], x, out),
             (Weights::Q8 { d, q }, Act::Q8 { d: xd, q: xq, .. }) => {
                 kernel().q8(&q[from * cols * PACK..to * cols * PACK], &d[from * cols / 32 * PACK..to * cols / 32 * PACK], xq, xd, out)
+            }
+            (Weights::Q4 { d, q }, Act::Q8 { d: xd, q: xq, .. }) => {
+                // a few packs at a time, so that the unfolded weights stay close to the core
+                let step = ((64 << 10) / (cols * PACK)).max(1);
+                let mut wide = vec![0i8; step.min(to - from) * cols * PACK];
+                for at in (from..to).step_by(step) {
+                    let end = (at + step).min(to);
+                    let wide = &mut wide[..(end - at) * cols * PACK];
+                    unfold(&q[at * cols * PACK / 2..end * cols * PACK / 2], wide);
+                    kernel().q8(wide, &d[at * cols / 32 * PACK..end * cols / 32 * PACK], xq, xd, &mut out[(at - from) * PACK..(end - from) * PACK]);
+                }
             }
             _ => unreachable!("activations prepared for another format"),
         }
@@ -598,6 +784,14 @@ pub fn dots8<'a>(a: &[f32], n: usize, rows: impl Iterator<Item = &'a [f32]>) -> 
         acc[..group.len()].iter().for_each(|sums| out.extend(sums.iter().map(|&s| s as f32)));
     }
     out
+}
+
+/// The choice of the experts: the candidates `among` put from the highest `rank` to the lowest
+/// (at equal rank, the lowest number first), cut to the first `keep`.
+pub fn best(mut among: Vec<usize>, keep: usize, rank: impl Fn(usize) -> f32) -> Vec<usize> {
+    among.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)).then(a.cmp(&b)));
+    among.truncate(keep);
+    among
 }
 
 pub fn softplus(x: f32) -> f32 {

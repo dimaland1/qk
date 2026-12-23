@@ -2,7 +2,7 @@
 
 *[English version](README.md)*
 
-Un moteur d'inférence écrit en Rust, sans aucune dépendance, pour faire tourner de grands modèles à mélange d'experts sur un PC sans carte graphique : **NemoChonk Nano 95B** de Mistral (95 milliards de paramètres, fichier GGUF MXFP4 de 53,4 Go, depuis la version 0.7.0) et **Qwen4-35B-A3B** (35 milliards, fichier GGUF Q4_K_M de 32,9 Go). But : le faire tenir sous 8 Go de mémoire vive en lisant les experts du modèle directement sur le SSD, et aller plus vite que llama.cpp dans ces conditions.
+Un moteur d'inférence écrit en Rust, sans aucune dépendance, pour faire tourner de grands modèles à mélange d'experts sur un PC sans carte graphique : **NemoChonk Nano 95B** de Mistral (95 milliards de paramètres, fichier GGUF MXFP4 de 53,4 Go, depuis la version 0.7.0) **Qwen4-35B-A3B** (35 milliards, fichier GGUF Q4_K_M de 32,9 Go) et, depuis la version 0.8.1, **Ming-3.0-audio-tiny** d'inclusionAI, à qui on pose une question à voix haute et qui répond à voix haute : son oreille, son modèle de langage et sa voix tournent tous dans qk. But : le faire tenir sous 8 Go de mémoire vive en lisant les experts du modèle directement sur le SSD, et aller plus vite que llama.cpp dans ces conditions.
 
 Le projet avance par phases. Chaque phase se termine par des portes : des seuils chiffrés, mesurés par une commande rangée dans ce dépôt. La [version anglaise](README.md) est la référence : elle est mise à jour en premier et liste les limites connues.
 
@@ -19,6 +19,9 @@ Le projet avance par phases. Chaque phase se termine par des portes : des seuils
 | 6 | Publication | ce dépôt |
 | chantier | Idées expérimentales | lecture en avance des experts, copie depuis la conversation, routage vers le cache, réflexion gardée, trois formats d'experts de plus : chacune mesurée, toutes éteintes par défaut (voir la version anglaise) |
 | chantier | NemoChonk Nano 95B | fait (version 0.7.0, étiquette `v0.7.0`, batterie complète repassée le 21 décembre 2026 : Qwen4 à 10,65 mots par seconde sous 8 Gio, 14,12 avec le module MTP) : sous un plafond de 8 Gio, 5,2 mots par seconde et 7,34 Go au plus ; mêmes réponses avec et sans plafond ; même mot préféré que llama.cpp b13526 sur 97,5 % de 3 175 mots ; API, client OpenAI officiel (15 sur 15) et OpenCode. Non fait : le module MTP de ce modèle, et la sauvegarde des lectures sur disque |
+| chantier | Ming : écouter et parler | fait (version 0.8.1). Un échange parlé entier (trois questions prises au micro, données comme fichiers de son) tient sous un plafond de 8 Gio sans rien régler (pic 6,95 Gio), sous 6 Gio avec `--cache 1` (4,65), sous 4 Gio avec le cache au minimum (3,87) : mêmes réponses et même son, à l'octet près. Même mot préféré que le programme officiel sur 91,68 % de 3 740 positions, perplexité à 1,47 % (l'écart comprend l'arrondi des experts à 4 bits). La voix demande 0,8 à 1,0 s de calcul par seconde de son une fois chargée. Limites : l'écoute est plus lente que le temps réel, environ 17 s avant sa voix au premier tour, pas de détection de fin de parole, Ming ne passe pas par l'API |
+| chantier | Socle commun | fait : un moteur pour trois modèles. Le calcul partagé se prouve sans aucun modèle sur le disque, chaque modèle a sa fiche de sorties attendues (`gates/empreintes/`), et une seule batterie, `./gates/batterie.sh`, vérifie les modèles présents |
+| version | 0.8.1 (ce dépôt, étiquette `v0.8.1`) | batterie passée le 23 décembre 2026 (`./gates/g1_gel.sh`). NemoChonk sous 8 Gio : 5,35 mots par seconde sur trois essais, 7,36 Go au plus, 24 tâches justes sur 24. Qwen4 sous 8 Gio : 9,92 mots par seconde, 6,91 Go au plus, 23 tâches justes sur 24, mesuré sur un second fichier du modèle, la variante « abliterated » publiée par huihui-ai et quantifiée par Unsloth (UD-Q4_K_M, 35,2 Go, experts en Q4_K, Q5_K, Q6_K et IQ4_XS mélangés), plus lente parce que ses experts sont plus lourds. Le fichier d'origine n'était plus sur la machine : ses chiffres sur cette page sont ceux de la version 0.7.0 |
 
 Fin de phase 1, mesuré contre llama.cpp b13435 :
 
@@ -51,13 +54,13 @@ Le démarrage, après la version 0.5.0 :
 - le moteur garde sur le disque la lecture du mode d'emploi et des outils d'un agent, et la reprend aux lancements suivants. Avec le réglage d'OpenCode conseillé plus bas, la réponse au premier message commence après 89 s au tout premier lancement, puis après 5 s ;
 - la réponse est la même, au bit près, qu'avec une lecture complète.
 
-Chaque version figée passe une batterie de contrôle (`./gates/p3_batterie.sh`, `./gates/p5_3.sh`) : calcul identique au bit près, même tirage donc même réponse quels que soient les réglages, vitesse stable sur trois essais, et 8 tâches vérifiables (du code Rust compilé et testé, des questions sur de vrais fichiers) réussies sur 3 tirages.
+Chaque version figée passe une batterie de contrôle (`./gates/batterie.sh` depuis la version 0.8.1, avec `./gates/p3_batterie.sh` et `./gates/n6_batterie.sh` pour la vitesse et les tâches vérifiables ; `./gates/p5_3.sh` avant) : calcul identique au bit près, même tirage donc même réponse quels que soient les réglages, vitesse stable sur trois essais, et 8 tâches vérifiables (du code Rust compilé et testé, des questions sur de vrais fichiers) réussies sur 3 tirages.
 
 Ce que le moteur ne fait pas : les images, les sorties contraintes (`response_format`), plusieurs requêtes à la fois (elles passent l'une après l'autre), l'outil imposé (`tool_choice` autre que `none` : le modèle décide). Il vise un processeur avec AVX-512 sous Windows ; compilé sur une machine sans AVX-512, il se rabat sur un calcul simple, juste mais lent.
 
 ## Compiler
 
-Il faut Rust (testé avec 1.98), sous Windows, et le fichier du modèle, qui n'est pas dans ce dépôt : les fichiers viennent de `ggml-org/Qwen4-35B-A3B-GGUF` sur Hugging Face (les trois parties `Q4_K_M` et, pour le module MTP, `mtp-Qwen4-35B-A3B-Q4_0.gguf`).
+Il faut Rust (testé avec 1.98), sous Windows, et le fichier du modèle, qui n'est pas dans ce dépôt : les fichiers viennent de `ggml-org/Qwen4-35B-A3B-GGUF` sur Hugging Face (les trois parties `Q4_K_M` et, pour le module MTP, `mtp-Qwen4-35B-A3B-Q4_0.gguf`). Ming vient de `inclusionAI/Ming-3.0-audio-tiny`, en fichiers d'origine que qk convertit une fois : `qk convert <dossier du modèle> <ming.gguf>`, puis `qk convert <dossier talker> <voix.gguf> q8` pour sa voix.
 
 ```
 cd engine
@@ -81,6 +84,8 @@ qk serve <modèle.gguf>
 ```
 
 Pour NemoChonk sous 8 Go : `qk serve <NemoChonk.gguf> --cache 2.5`. Ses niveaux de réflexion sont `low`, `high` et `max`, et son nom dans l'API est `nemochonk-nano-95b-a7b`.
+
+Parler avec Ming : `qk chat <ming.gguf> --mic --speak <voix.gguf>`. Entrée, tu parles, Entrée ; la réponse s'écrit, puis elle est dite morceau par morceau (`q` pour sortir). Sans `--mic`, tu tapes la question et il répond à voix haute. `--language fr` règle la langue de la voix, `--sound <réponse.wav>` écrit aussi la réponse dans un fichier, `--silent` ne joue rien. `qk speak <voix.gguf> <son.wav> <texte>` dit un texte dans un fichier.
 
 Options communes : `--saved <dossier>|off` (où le serveur garde ses lectures, voir plus bas), `--reasoning off|low|high|xhigh`, `--temp`, `--top-k`, `--top-p`, `--max`, `--seed`, `--system`, `--port`, `--cache <Go>` pour la mémoire donnée au cache d'experts (4 par défaut ; le moteur occupe environ 3 Go de plus) et `--threads <N>` pour le nombre de fils de calcul (un par cœur par défaut).
 
@@ -142,9 +147,9 @@ Autres commandes, pour vérifier et mesurer le moteur : `qk info`, `qk tok`, `qk
 | Chemin | Contenu |
 |---|---|
 | `engine/` | le moteur `qk`, en Rust : la seule partie nécessaire pour le compiler et le lancer |
-| `gates/` | les scripts qui vérifient et mesurent le moteur, un préfixe par phase (`p0_` à `p5_`), `e` pour les idées expérimentales et `n` pour NemoChonk ; voir [gates/README.md](gates/README.md) |
+| `gates/` | les scripts qui vérifient et mesurent le moteur, un préfixe par phase (`p0_` à `p5_`), `e` pour les idées expérimentales, `n` pour NemoChonk, `m` et `vm` pour Ming et sa voix, `s` pour le socle commun ; voir [gates/README.md](gates/README.md) |
 | `prototypes/` | premiers essais de noyaux de calcul en C (AVX2, AVX-512), écrits avant le moteur ; voir [prototypes/README.md](prototypes/README.md) |
 
-Les scripts des portes se lancent depuis la racine du dépôt (`./gates/p5_3.sh exact`) et attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ceux de NemoChonk attendent llama.cpp b13526 dans `dl_llamacpp_b13526/` et le modèle dans `dl_nemochonk/`. Ces dossiers ne sont pas versionnés.
+Les scripts des portes se lancent depuis la racine du dépôt (`./gates/p5_3.sh exact`) et attendent llama.cpp b13435 dans `dl_llamacpp/` et le modèle dans `dl_qwen4/` ; ceux de NemoChonk attendent llama.cpp b13526 dans `dl_llamacpp_b13526/` et le modèle dans `dl_nemochonk/`. Depuis la version 0.8.1, le fichier de chaque modèle et ses sorties attendues sont écrits dans une fiche sous `gates/empreintes/`, et les portes de Ming qui rejouent le programme officiel attendent son Python dans la variable `QK_MING_PYTHON`. Ces dossiers ne sont pas versionnés.
 
 Licence MIT, voir [LICENSE](LICENSE). Les tables Unicode de `engine/src/unicode_data.rs` sont générées à partir de celles de llama.cpp (licence MIT, voir [THIRD_PARTY.md](THIRD_PARTY.md)).

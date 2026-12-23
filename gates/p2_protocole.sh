@@ -30,7 +30,7 @@ gcc -O2 gates/p0_ballast.c -o build/p0_ballast.exe -lpsapi && gcc -O2 gates/p0_c
 python -I gates/p2_questions.py > build/p0_q4.txt
 Q=$(cygpath -w "$PWD/engine/target/release/qk.exe")
 # QK_MODELE : un autre fichier que le Qwen4 officiel (le relevé prend alors le suffixe QK_SUFFIXE).
-M=$(cygpath -w "$PWD/${QK_MODELE:-dl_qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf}")
+M=$(cygpath -w "$PWD/${QK_MODELE:-dl_huihui/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}")
 LEAVE=$(python -I -c "print($N + 1.5)")
 OUT=build/p2_protocole_$N${EXTRA:+_mtp}${QK_SUFFIXE:-}.txt
 

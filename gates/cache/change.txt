@@ -1,0 +1,12 @@
+Explique comment on fait un pain au levain à la maison, étape par étape.
+Write a Python function that merges two sorted lists, and explain its complexity.
+Quelles sont les causes de la chute de l'Empire romain d'Occident ?
+Explain how a black hole forms and what the event horizon is.
+Rédige un poème de douze vers sur la mer en hiver.
+What is the difference between a will and a trust in inheritance law?
+Résous l'équation x² − 5x + 6 = 0 et explique chaque étape.
+Explain the offside rule in football to someone who has never watched a match.
+Comment fonctionne un vaccin à ARN messager ?
+Write an SQL query that returns the three best-selling products per month, and explain it.
+Explique la différence entre un accord majeur et un accord mineur en musique.
+Describe how a suspension bridge carries its load.

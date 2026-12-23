@@ -1,0 +1,12 @@
+# Fiche d'empreintes — Qwen4-35B-A3B oblitéré (huihui-ai, quantifié par Unsloth : experts en
+# Q4_K, Q5_K, Q6_K et IQ4_XS mélangés) : le Qwen4 de travail depuis la porte S4.
+# Lue par gates/batterie.sh. Empreintes prises par gates/s4_oblitere.sh (22 décembre 2026).
+# Le module MTP du fichier officiel (dl_mtp/mtp-Qwen4-35B-A3B-Q4_0.gguf, option --mtp) marche avec
+# lui : mêmes empreintes, 77,5 % de mots devinés juste à 600 mots.
+NOM="Qwen4 oblitéré (UD-Q4_K_M)"
+FICHIER=dl_huihui/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+SOURCE="Hugging Face, huihui-ai : Qwen4-35B-A3B-UD-Q4_K_M, 2 morceaux (-00001-of-00002 et -00002-of-00002), 35,18 Go"
+OPTIONS=""
+BANC_150="8ad6bc213ad368f5 9d092350ffb35e44 0c79d68ef04464bc 32ebc3639ac2b5a0"
+BANC_600="13c74c7a351cdabe 7c6ec18fc1c06dc1 a1ba283506812f16 e34fd44c56627e34"
+TIRAGE=oui

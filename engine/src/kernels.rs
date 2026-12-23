@@ -45,6 +45,9 @@ pub enum Packed {
     Iq4Xs,
     /// 4 bits per weight (sign, then 8 magnitudes); 8 blocks of 32, each scaled by a power of two.
     Mxfp4,
+    /// The high 16 bits of a float, row after row: experts kept as their authors published
+    /// them, to check a computation without any rounding of the weights.
+    Bf16,
 }
 
 /// The 16 values of an MXFP4 nibble (`kvalues_mxfp4`: twice the "E2M1" floats 0 to 6).
@@ -66,6 +69,7 @@ impl Packed {
             "Q6_K" => Packed::Q6K,
             "IQ4_XS" => Packed::Iq4Xs,
             "MXFP4" => Packed::Mxfp4,
+            "BF16" => Packed::Bf16,
             _ => return None,
         })
     }
@@ -77,6 +81,7 @@ impl Packed {
             Packed::Q5K => 176,
             Packed::Q6K => 210,
             Packed::Iq4Xs | Packed::Mxfp4 => 136,
+            Packed::Bf16 => 512,
         }
     }
 }
@@ -251,6 +256,24 @@ pub trait MatMul: Sync {
     fn bf16_many(&self, w: &[u16], xs: &[&[f64]], out: &mut [f32]) {
         let per = out.len() / xs.len().max(1);
         xs.iter().zip(out.chunks_exact_mut(per.max(1))).for_each(|(x, o)| self.bf16(w, x, o));
+    }
+
+    /// bf16 weights, sums in single precision, for several vectors at once: each row adds its
+    /// products in column order, product and sum rounded together (`mul_add`), in single
+    /// precision. Half the work of `bf16_many` per product, and not its bits: each sum is
+    /// rounded to 24 bits instead of 53. Every kernel gives the same bits as this one.
+    fn bf16_single(&self, w: &[u16], xs: &[&[f32]], out: &mut [f32]) {
+        let per = out.len() / xs.len().max(1);
+        for (x, out) in xs.iter().zip(out.chunks_exact_mut(per.max(1))) {
+            for (pack, o) in out.chunks_exact_mut(PACK).enumerate() {
+                let mut sums = [0f32; PACK];
+                for (c, &v) in x.iter().enumerate() {
+                    let weights = &w[(pack * x.len() + c) * PACK..][..PACK];
+                    sums.iter_mut().zip(weights).for_each(|(s, &w)| *s = f32::from_bits((w as u32) << 16).mul_add(v, *s));
+                }
+                o.copy_from_slice(&sums);
+            }
+        }
     }
 
     /// Update of a float matrix stored in packs: to each weight (row, column),
@@ -941,6 +964,84 @@ unsafe fn floats_avx512<const BF16: bool>(w: *const u8, len: usize, xs: &[&[f64]
     }
 }
 
+/// `bf16_single` for `M` vectors and `S` packs of rows at once: S × M sums advance together,
+/// each in its register, so the processor never waits for the end of an addition. The 16
+/// weights of a column are loaded and widened once and serve the M vectors. Does the packs
+/// from `pack` on, `S` by `S`, and returns the first one it left. The outputs of vector `i`
+/// start at `out + i × per`.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn single_avx512<const S: usize, const M: usize>(w: *const u16, cols: usize, mut pack: usize, packs: usize, xs: &[&[f32]], out: *mut f32, per: usize) -> usize {
+    let x: [*const f32; M] = std::array::from_fn(|i| xs[i].as_ptr());
+    while pack + S <= packs {
+        let mut acc = [[_mm512_setzero_ps(); M]; S];
+        for c in 0..cols {
+            for (s, sums) in acc.iter_mut().enumerate() {
+                // SAFETY: the caller checked that `w` holds `packs` packs of `cols` columns and each vector `cols` values.
+                unsafe {
+                    let at = w.add(((pack + s) * cols + c) * PACK);
+                    let v = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(_mm256_loadu_si256(at as *const _))));
+                    for (sum, x) in sums.iter_mut().zip(&x) {
+                        *sum = _mm512_fmadd_ps(v, _mm512_set1_ps(*x.add(c)), *sum);
+                    }
+                }
+            }
+        }
+        for (s, sums) in acc.iter().enumerate() {
+            for (i, &sum) in sums.iter().enumerate() {
+                // SAFETY: the caller checked that `out` holds `per` ≥ `packs × 16` values per vector.
+                unsafe { _mm512_storeu_ps(out.add(i * per + (pack + s) * PACK), sum) };
+            }
+        }
+        pack += S;
+    }
+    pack
+}
+
+/// `bf16_single`: the vectors by 12, 6, 3, 2 or 1, with enough packs of rows at once for at
+/// least four sums to advance together (see `single_avx512`); the packs left over go one by one.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn bf16_single_avx512(w: &[u16], xs: &[&[f32]], out: &mut [f32]) {
+    let Some(first) = xs.first() else { return };
+    let cols = first.len();
+    let per = out.len() / xs.len();
+    assert!(out.len() == per * xs.len() && per % PACK == 0 && w.len() >= per * cols && xs.iter().all(|x| x.len() == cols));
+    let packs = per / PACK;
+    let (w, mut i) = (w.as_ptr(), 0);
+    while i < xs.len() {
+        // SAFETY: sizes checked by the assertion above; `M` vectors are left from `i` on.
+        unsafe {
+            let o = out.as_mut_ptr().add(i * per);
+            i += match xs.len() - i {
+                12.. => {
+                    let at = single_avx512::<2, 12>(w, cols, 0, packs, &xs[i..], o, per);
+                    single_avx512::<1, 12>(w, cols, at, packs, &xs[i..], o, per);
+                    12
+                }
+                6.. => {
+                    let at = single_avx512::<2, 6>(w, cols, 0, packs, &xs[i..], o, per);
+                    single_avx512::<1, 6>(w, cols, at, packs, &xs[i..], o, per);
+                    6
+                }
+                3.. => {
+                    let at = single_avx512::<2, 3>(w, cols, 0, packs, &xs[i..], o, per);
+                    single_avx512::<1, 3>(w, cols, at, packs, &xs[i..], o, per);
+                    3
+                }
+                2 => {
+                    let at = single_avx512::<4, 2>(w, cols, 0, packs, &xs[i..], o, per);
+                    single_avx512::<1, 2>(w, cols, at, packs, &xs[i..], o, per);
+                    2
+                }
+                _ => {
+                    let at = single_avx512::<4, 1>(w, cols, 0, packs, &xs[i..], o, per);
+                    single_avx512::<1, 1>(w, cols, at, packs, &xs[i..], o, per);
+                    1
+                }
+            };
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f")]
 unsafe fn rank1_avx512(w: &mut [f32], x: &[f32], e: &[f32]) {
     assert!(w.len() == x.len() * e.len() && e.len() % PACK == 0);
@@ -1016,6 +1117,10 @@ impl MatMul for Avx512 {
 
     fn bf16_many(&self, w: &[u16], xs: &[&[f64]], out: &mut [f32]) {
         unsafe { floats_avx512::<true>(w.as_ptr() as *const u8, w.len() * 2, xs, out) }
+    }
+
+    fn bf16_single(&self, w: &[u16], xs: &[&[f32]], out: &mut [f32]) {
+        unsafe { bf16_single_avx512(w, xs, out) }
     }
 }
 
@@ -1691,4 +1796,41 @@ pub fn check() -> std::io::Result<()> {
         return Err(std::io::Error::other("a fast kernel does not return the same bits as the simple kernel"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every fast kernel gives the same bits as the simple one, for every kind of product
+    /// (`check`, the computation behind `qk kernels`).
+    #[test]
+    fn fast_kernels_agree_with_the_simple_one() {
+        check().unwrap();
+    }
+
+    /// The single-precision product gives the same bits with the simple kernel and with the
+    /// AVX-512 one, for every way the vectors and the packs of rows are grouped.
+    #[test]
+    fn single_precision_products_agree() {
+        let Some(fast) = Avx512::detect() else { return };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..60 {
+            let (packs, cols, vectors) = (1 + round % 11, [7usize, 64, 33, 128][round % 4], 1 + round * 7 % 29);
+            // weights and activations between −2 and 2, a few zeros
+            let w: Vec<u16> = (0..packs * cols * PACK).map(|_| ((next() % 4000) as f32 / 1000.0 - 2.0).to_bits().wrapping_shr(16) as u16).collect();
+            let xs: Vec<Vec<f32>> = (0..vectors).map(|_| (0..cols).map(|_| (next() % 4000) as f32 / 1000.0 - 2.0).collect()).collect();
+            let xs: Vec<&[f32]> = xs.iter().map(|x| &x[..]).collect();
+            let (mut a, mut b) = (vec![0f32; vectors * packs * PACK], vec![1f32; vectors * packs * PACK]);
+            Simple.bf16_single(&w, &xs, &mut a);
+            fast.bf16_single(&w, &xs, &mut b);
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "round {round}: {packs} packs, {cols} columns, {vectors} vectors");
+        }
+    }
 }
