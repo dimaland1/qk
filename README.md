@@ -8,7 +8,7 @@ An inference engine written from scratch in Rust, with no dependency at all, tha
 - **Qwen4-35B-A3B**: 35 billion parameters, a 32.9 GB GGUF file (Q4_K_M);
 - **Ming-3.0-audio-tiny** from inclusionAI, since version 0.8.1: you ask it a question aloud and it answers aloud. Its ears, its language model and its voice all run in qk.
 
-It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
+It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 and AVX2 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
 
 This is a learning project. Every number below was measured on one machine, by a script kept in this repository, against llama.cpp on the same machine (Ming is checked against its official program instead).
 
@@ -81,7 +81,8 @@ A whole spoken exchange, three questions recorded at a microphone and given as s
 
 Read these before you try it:
 
-- **Windows only**, and the fast kernels need **AVX-512 with VNNI** (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without AVX-512 it falls back on a simple computation, correct but slow.
+- **Windows only.**
+- **AVX-512 is not required for Qwen4.** The fastest kernels need AVX-512 with VNNI (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without it the engine picks its **AVX2 kernel** on its own (it needs AVX2, FMA and F16C). Checked with an executable built without AVX-512: the same outputs, bit for bit, as the AVX-512 kernel, and on Qwen4's Q4_K_M file the same writing speed (10.89 tokens per second against 10.95, no memory cap, PC in use), because writing is limited by memory and the SSD, not by the width of the registers. Reading a prompt is slower (3,267 tokens in 102 s against 86 s). Two limits. The AVX2 kernel covers Q4_K, Q4_0, Q8_0, BF16 and F32: NemoChonk (MXFP4) and experts in Q5_K, Q6_K or IQ4_XS fall back on a simple computation, correct but slow. And it has only run on the test machine, forced with `--kernel avx2`: never on a processor that really lacks AVX-512.
 - **Three models**: Qwen4-35B-A3B (Q4_K_M), NemoChonk Nano 95B (MXFP4) and Ming-3.0-audio-tiny (converted by `qk convert`). It is not a general GGUF runner. For Qwen4, experts may also be in Q5_K, Q6_K or IQ4_XS, which is what the Unsloth quantization of the same model mixes (`gates/e5_formats.sh`); these three formats and MXFP4 have an AVX-512 kernel only, a processor without it falls back to the reference computation.
 - **Reading a prompt is slow**: 35 to 40 tokens per second for Qwen4, against 66 for llama.cpp, and 28 to 31 for NemoChonk. An agent's first message (thousands of tokens of instructions and tools) therefore waits: for Qwen4, 76 s with the OpenCode setting recommended below, more than 6 minutes without it. For Qwen4 the engine saves that read to disk, so it is paid once (see below).
 - **NemoChonk is behind Qwen4 on three points**: its reads are not saved to disk yet, so OpenCode's own first message (10,222 tokens) waits 334 s after every engine start; its MTP module is not supported (3.5 GB, it would not fit under 8 GB with the rest); and its chat template has no "reasoning off" (`low` is the lowest level). Its memory also grows with the conversation: 7.9 GB at 10,500 tokens with the 2.5 GB cache.
