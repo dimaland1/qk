@@ -9,6 +9,7 @@ mod calc;
 mod convert;
 mod dialogue;
 mod gguf;
+mod gpu;
 mod json;
 mod kernels;
 mod audio;
@@ -20,6 +21,7 @@ mod nemo;
 mod probe;
 mod saved;
 mod server;
+mod sys;
 mod threads;
 mod tok;
 mod unicode_data;
@@ -1477,6 +1479,36 @@ fn main() -> ExitCode {
         }
         args.drain(i..i + 2);
     }
+    if let Some(i) = args.iter().position(|a| a == "--key") {
+        match args.get(i + 1) {
+            Some(key) if !key.is_empty() => drop(server::KEY.set(key.clone())),
+            _ => {
+                eprintln!("error: --key expects the secret the requests must carry");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
+    } else if let Ok(key) = std::env::var("QK_KEY") {
+        if !key.is_empty() {
+            drop(server::KEY.set(key));
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--public") {
+        server::PUBLIC.store(true, std::sync::atomic::Ordering::Relaxed);
+        args.remove(i);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--device") {
+        match args.get(i + 1).map(String::as_str) {
+            Some("auto") => {}
+            Some("cpu") => gpu::WANT.store(1, std::sync::atomic::Ordering::Relaxed),
+            Some("gpu") => gpu::WANT.store(2, std::sync::atomic::Ordering::Relaxed),
+            _ => {
+                eprintln!("error: --device expects auto (an NVIDIA card if there is one), cpu or gpu");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
+    }
     if let Some(i) = args.iter().position(|a| a == "--threads") {
         match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
             Some(n) if n >= 1 => threads::WANTED.store(n, std::sync::atomic::Ordering::Relaxed),
@@ -1489,6 +1521,8 @@ fn main() -> ExitCode {
     }
     let run = match (args.get(1).map(String::as_str), args.get(2)) {
         (Some("kernels"), None) => kernels::check(),
+        (Some("card"), None) => gpu::check(false),
+        (Some("card"), Some(what)) if what == "exp" => gpu::check(true),
         (Some("probe"), None) => probe::run(),
         (Some("convert"), Some(dir)) if args.len() >= 4 => convert::run(Path::new(dir), Path::new(&args[3]), args.get(4).map(String::as_str)),
         (Some("speak"), Some(model)) if args.len() >= 5 => speak(Path::new(model), Path::new(&args[3]), args[4..].to_vec()),
@@ -1513,7 +1547,7 @@ fn main() -> ExitCode {
         }
         (Some(cmd @ ("chat" | "serve")), Some(model)) => talk(Path::new(model), &args[3..], cmd == "serve"),
         _ => {
-            eprintln!("usage: qk chat <model.gguf> [question] [--reasoning off|low|high|xhigh] [--temp T] [--max N] [--seed N] [--system text] [--mic] [--speak voice.gguf [--language fr] [--steps N] [--sound answer.wav] [--silent]]\n       qk speak <voice.gguf> <sound.wav> <text> [--language fr] [--voice name] [--seed N] [--steps N] [--play] [--raw]\n       qk serve <model.gguf> [--port 8080] [same options]\n       qk info <model.gguf> [tensors]\n       qk tok <model.gguf> <corpus> <output> [special]\n       qk verify <model.gguf> <llama.cpp values> [force]\n       qk chain <model.gguf> <llama.cpp dump>\n       qk agree <model.gguf> <llama.cpp dump> [output] [tokens per chunk]\n       qk bench <model.gguf> <questions.txt> [tokens per question]\n       qk kernels\n       qk probe\n       qk convert <Ming model directory> <output.gguf> [bf16]\n       qk hear <Ming model.gguf> <sound.wav> <official dump> [tokens at most]\ncommon options: --cache <GB> for the expert cache memory (4 by default), --threads <N> for the number of compute threads (one per core by default), --mtp <module.gguf> to join the MTP module, --saved <dir>|off for the reads saved to disk, --keep-reasoning for the server to put its past responses back as it wrote them, --kernel simple for the reference computation, --kernel avx2 for the AVX2 kernel where AVX-512 is available");
+            eprintln!("usage: qk chat <model.gguf> [question] [--reasoning off|low|high|xhigh] [--temp T] [--max N] [--seed N] [--system text] [--mic] [--speak voice.gguf [--language fr] [--steps N] [--sound answer.wav] [--silent]]\n       qk speak <voice.gguf> <sound.wav> <text> [--language fr] [--voice name] [--seed N] [--steps N] [--play] [--raw]\n       qk serve <model.gguf> [--port 8080] [same options]\n       qk info <model.gguf> [tensors]\n       qk tok <model.gguf> <corpus> <output> [special]\n       qk verify <model.gguf> <llama.cpp values> [force]\n       qk chain <model.gguf> <llama.cpp dump>\n       qk agree <model.gguf> <llama.cpp dump> [output] [tokens per chunk]\n       qk bench <model.gguf> <questions.txt> [tokens per question]\n       qk kernels\n       qk probe\n       qk convert <Ming model directory> <output.gguf> [bf16]\n       qk hear <Ming model.gguf> <sound.wav> <official dump> [tokens at most]\ncommon options: --cache <GB> for the expert cache memory (4 by default), --threads <N> for the number of compute threads (one per core by default), --mtp <module.gguf> to join the MTP module, --saved <dir>|off for the reads saved to disk, --keep-reasoning for the server to put its past responses back as it wrote them, --kernel simple for the reference computation, --kernel avx2 for the AVX2 kernel where AVX-512 is available, --device auto|cpu|gpu for where the products are computed (an NVIDIA card if there is one, by default; qk card checks it), --key <secret> for the server to answer only the requests that carry it, --public for the server to listen beyond this machine (needs a key)");
             return ExitCode::from(2);
         }
     };

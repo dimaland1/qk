@@ -1,5 +1,7 @@
 //! The local OpenAI-compatible API: `/v1/chat/completions` (answered in one piece or streamed)
-//! and `/v1/models`. Listens on this machine only, one request at a time.
+//! and `/v1/models`. Listens on this machine only, one request at a time; with `--public` and a
+//! key (`--key`, or `QK_KEY` in the environment) it listens on every address of the machine and
+//! answers only the requests that carry the key (`Authorization: Bearer <key>`).
 
 use crate::dialogue::{tokens, tool_specs, Family, Message, Settings};
 use crate::json::{quote, J};
@@ -33,12 +35,27 @@ const KEPT_MOST: usize = 2048;
 fn signature<'a>(calls: impl Iterator<Item = (&'a str, &'a J)>) -> String {
     calls.map(|(name, args)| format!("{name}\u{1}{}\u{2}", args.dump())).collect()
 }
+/// Option `--key`: the secret every request must carry. Without it, no check (and no `--public`).
+pub static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Option `--public`: listen on every address of the machine instead of this machine only.
+pub static PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True if `given` is the key, compared without stopping at the first difference.
+fn right_key(given: &str, key: &str) -> bool {
+    given.len() == key.len() && given.bytes().zip(key.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
 /// Maximum request size: enough for a very long prompt, no more.
 const MAX_BODY: usize = 16 << 20;
 
 pub fn serve<F: Family>(m: &F, tok: &Tokenizer, base: &Settings, port: u16) -> io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("qk listening on http://127.0.0.1:{port}/v1 (model '{}', Ctrl+C to stop)", F::NAME);
+    let public = PUBLIC.load(std::sync::atomic::Ordering::Relaxed);
+    if public && KEY.get().is_none_or(|k| k.len() < 16) {
+        return Err(io::Error::other("--public needs a key of at least 16 characters (--key, or QK_KEY in the environment)"));
+    }
+    let host = if public { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((host, port))?;
+    eprintln!("qk listening on http://{host}:{port}/v1 (model '{}'{}, Ctrl+C to stop)", F::NAME, if KEY.get().is_some() { ", key required" } else { "" });
     let mut mem = F::Mem::default();
     for (n, stream) in listener.incoming().enumerate() {
         let Ok(mut s) = stream else { continue };
@@ -83,6 +100,12 @@ fn handle<F: Family>(s: &mut TcpStream, m: &F, tok: &Tokenizer, base: &Settings,
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok())
         .unwrap_or(0);
+    if let Some(key) = KEY.get() {
+        let given = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map_or("", |(_, v)| v.trim());
+        if !right_key(given.strip_prefix("Bearer ").unwrap_or(""), key) {
+            return fail(s, "401 Unauthorized", "missing or wrong key");
+        }
+    }
     if length > MAX_BODY {
         return fail(s, "413 Payload Too Large", "request too large");
     }

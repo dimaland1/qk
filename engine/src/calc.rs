@@ -76,6 +76,8 @@ pub struct Mat {
     /// True: the sums of the products are made in single precision (`single`).
     single: bool,
     w: Weights,
+    /// The same weights on the graphics card, if the products are computed there (`to_card`).
+    card: Option<crate::gpu::Dense>,
 }
 
 enum Weights {
@@ -127,7 +129,29 @@ pub struct Q8K {
 }
 
 impl Q8K {
+    /// The scales, the integers (sub-blocks in `SLOT` order) and the sums of the sub-blocks.
+    pub fn parts(&self) -> (&[f32], &[i8], &[i16]) {
+        (&self.d, &self.q, &self.sums)
+    }
+
     pub fn of(v: &[f32]) -> Q8K {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { Self::of_avx2(v) };
+        }
+        Self::of_plain(v)
+    }
+
+    /// The same code, compiled for the processors that round in one instruction (elsewhere each
+    /// rounding is a call): same operations, same bits.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn of_avx2(v: &[f32]) -> Q8K {
+        Self::of_plain(v)
+    }
+
+    #[inline(always)]
+    fn of_plain(v: &[f32]) -> Q8K {
         let nb = v.len() / 256;
         let (mut d, mut q, mut sums) = (Vec::with_capacity(nb), vec![0i8; v.len()], Vec::with_capacity(nb * 8));
         for (k, b) in v.chunks_exact(256).enumerate() {
@@ -158,6 +182,22 @@ pub struct Q80 {
 
 impl Q80 {
     pub fn of(v: &[f32]) -> Q80 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { Self::of_avx2(v) };
+        }
+        Self::of_plain(v)
+    }
+
+    /// The same code, compiled for the processors that round in one instruction: same bits.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn of_avx2(v: &[f32]) -> Q80 {
+        Self::of_plain(v)
+    }
+
+    #[inline(always)]
+    fn of_plain(v: &[f32]) -> Q80 {
         let (mut d, mut q) = (Vec::with_capacity(v.len() / 32), Vec::with_capacity(v.len()));
         for b in v.chunks_exact(32) {
             let max = b.iter().fold(0f32, |m, a| m.max(a.abs()));
@@ -337,7 +377,7 @@ impl Mat {
             "BF16" => Weights::Bf16(vec![0; padded * cols]),
             _ => Weights::Float(vec![0.0; padded * cols]),
         };
-        Ok(Mat { cols, rows, filled: 0, exact: false, single: false, w })
+        Ok(Mat { cols, rows, filled: 0, exact: false, single: false, w, card: None })
     }
 
     /// The same matrix, whose products no longer round the activations (see `exact`).
@@ -447,6 +487,27 @@ impl Mat {
         self.rows
     }
 
+    /// Copies the weights to the graphics card, if there is one, the matrix is Q8_0 and it holds
+    /// at least `smallest` weights: its products are then computed there, with the same bits.
+    /// The copy in memory stays, for the few computations that read rows one by one.
+    pub fn to_card(&mut self, smallest: usize) {
+        if self.single || self.card.is_some() || self.rows * self.cols < smallest.max(1) || self.cols % 32 != 0 {
+            return;
+        }
+        if let Weights::Q8 { d, q } = &self.w {
+            self.card = crate::gpu::Dense::new(self.rows, self.cols, d, q);
+        }
+    }
+
+    pub fn on_card(&self) -> bool {
+        self.card.is_some()
+    }
+
+    /// The matrix on the card, if it is there.
+    pub fn dense(&self) -> Option<&crate::gpu::Dense> {
+        self.card.as_ref()
+    }
+
     /// How many values a vector it multiplies holds.
     pub fn cols(&self) -> usize {
         self.cols
@@ -504,6 +565,19 @@ impl Mat {
     fn mul_plain(&self, x: &[f32]) -> Vec<f32> {
         let (cols, rows) = (self.cols, self.rows);
         let n = x.len() / cols;
+        if let Some(card) = &self.card {
+            let acts: Vec<Q80> = if n == 1 { vec![Q80::of(x)] } else { par_map(n, |i| Q80::of(&x[i * cols..(i + 1) * cols])) };
+            match card.mul(&acts) {
+                Ok(out) => {
+                    went_through(rows.div_ceil(PACK) * (cols * PACK + cols));
+                    return out;
+                }
+                Err(e) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| eprintln!("{e}: this product is computed on the processor"));
+                }
+            }
+        }
         let acts = match self.single {
             true => x.chunks_exact(cols).map(|v| Act::S(v.to_vec())).collect(),
             false => par_map(n, |i| self.prepare(&x[i * cols..(i + 1) * cols])),

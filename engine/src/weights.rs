@@ -1,8 +1,8 @@
 //! Reading the weights from disk and decoding them into floating-point numbers.
 //!
-//! Phase 2: everything is read directly from the SSD, bypassing the Windows file cache —
+//! Phase 2: everything is read directly from the SSD, bypassing the system's file cache —
 //! otherwise the cache would hold the model in memory in our place, outside our
-//! counters. Only `BlockReader` touches the system.
+//! counters. Only `BlockReader` touches the system, through `sys`.
 
 use crate::calc::{Mat, PackedMat};
 use crate::kernels::{q4k_scales, Packed};
@@ -48,10 +48,9 @@ impl Buf {
     }
 }
 
-/// The only point of contact with the system for reading weights: a Linux port
-/// only touches this. Files are opened with direct I/O, Windows keeps nothing in cache.
-/// Each lane has its own file handles: on a shared handle, Windows would
-/// serialize the reads.
+/// The only point of contact with the system for reading weights. Files are opened with
+/// direct I/O (`sys::open_direct`): the system keeps nothing in its file cache. Each lane
+/// has its own file handles: on a shared handle, Windows would serialize the reads.
 pub struct BlockReader {
     lanes: Vec<Mutex<Vec<File>>>,
     next: AtomicUsize,
@@ -60,9 +59,7 @@ pub struct BlockReader {
 impl BlockReader {
     /// `lanes`: number of reads in flight at once.
     pub fn open(paths: &[PathBuf], lanes: usize) -> io::Result<BlockReader> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-        let open = |p: &PathBuf| std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(p);
+        let open = |p: &PathBuf| crate::sys::open_direct(p);
         let lanes = (0..lanes).map(|_| Ok(Mutex::new(paths.iter().map(open).collect::<io::Result<_>>()?))).collect::<io::Result<_>>()?;
         Ok(BlockReader { lanes, next: AtomicUsize::new(0) })
     }
@@ -70,11 +67,10 @@ impl BlockReader {
     /// Fills `buf` (aligned, size a multiple of a sector) from `offset` (a multiple of a
     /// sector). Returns the number of bytes read: fewer than requested only at end of file.
     pub fn read(&self, file: usize, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::windows::fs::FileExt;
         let lane = self.lanes[self.next.fetch_add(1, Ordering::Relaxed) % self.lanes.len()].lock().unwrap();
         let mut done = 0;
         while done < buf.len() {
-            let n = lane[file].seek_read(&mut buf[done..], offset + done as u64)?;
+            let n = crate::sys::read_at(&lane[file], &mut buf[done..], offset + done as u64)?;
             done += n;
             if n == 0 || n % SECTOR != 0 {
                 break;
@@ -294,7 +290,7 @@ impl WeightStore {
 
     /// The bytes of a whole tensor, passed to `f` in chunks of a whole number of blocks:
     /// a large tensor is never held in memory twice.
-    fn pieces(&self, t: &Tensor, mut f: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn pieces(&self, t: &Tensor, mut f: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
         let block = t.kind.block_bytes as usize;
         let len = t.bytes() as usize;
         let step = ((16 << 20) / block * block).min(len).max(block);

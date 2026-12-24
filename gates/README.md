@@ -71,6 +71,7 @@ Their results go to `build/`.
 | base | `c1_cache.sh`, `c1_cache.py`, `cache/` | a measurement, not a gate: the share of experts found in the cache over a long conversation (one topic, twelve topics, a long document), read from the engine's `QK_CACHE_TRACE` |
 | Ming | `m6_plafond.sh` | the small Ming's memory under an imposed ceiling: a whole spoken exchange (listening, answer, voice) replayed free, then under 8, 6 and 4 GiB; same answers and same sound, byte for byte |
 | Candidate | `z1_entetes.py` | ZONOS3-Small read from its headers only (two small config files and the header of two weight files, no weights): layers, formats, shapes, the weight of one expert and of one step |
+| ZONOS3 | `z2_fichiers.py` | gate Z2: downloads the seven files of the 4-bit version of ZONOS3-Small (42.3 GB), resuming an interrupted file, and checks each size and SHA-256 against the published manifest |
 | Curve | `c2_courbe.sh` | memory → speed: the speed protocol under a ceiling replayed at 8, 12, 16 and 24 GiB on NemoChonk and the working Qwen4, all the extra memory given to the expert cache; a size is skipped when the machine lacks the free memory |
 | Freeze | `g1_gel.sh` | the controls of a frozen version (0.8.1) on the working models: `batterie.sh`, then 3 speed trials under 8 GiB and 24 correctness tasks for the working Qwen4 (`p3_batterie.sh`) and for NemoChonk (`n6_batterie.sh`) |
 

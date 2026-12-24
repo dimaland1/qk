@@ -10,6 +10,8 @@ An inference engine written from scratch in Rust, with no dependency at all, tha
 
 It does so by keeping only a few gigabytes of the model's experts in memory and reading the others straight from the SSD, with its own AVX-512 and AVX2 kernels, and it speaks the OpenAI API, tools included, so a coding agent such as OpenCode can use it.
 
+Since version 0.8.2 the same executable also **builds and runs under Linux**, and **uses an NVIDIA graphics card when the machine has one**: on a rented RTX 5090 the 35-billion model writes at **51.39 tokens per second, with the same bits as the processor**. A card is still not needed: without one, nothing changes.
+
 This is a learning project. Every number below was measured on one machine, by a script kept in this repository, against llama.cpp on the same machine (Ming is checked against its official program instead).
 
 ## Numbers
@@ -77,11 +79,27 @@ A whole spoken exchange, three questions recorded at a microphone and given as s
 - The voice takes 0.8 to 1.0 s of computing per second of sound once loaded: real time, with no margin, on this processor. A voice file on 4 bits is about 10 % slower than the 8-bit one and takes 0.56 GiB of memory instead of 0.99.
 - On a long text said in 114 pieces: none said twice, none cut (`gates/vm6_arret.sh`).
 
+### On an NVIDIA card (version 0.8.2)
+
+If the machine has an NVIDIA card, qk uses it (`--device auto`, the default; `--device cpu` and `--device gpu` force one or the other). No library is added: the engine calls the NVIDIA driver directly, and its card functions are CUDA C (`engine/src/gpu.cu`) compiled once to a text embedded in the executable (`engine/src/gpu.ptx`).
+
+Measured on rented Linux machines, on the "abliterated" variant of Qwen4-35B-A3B from huihui-ai (Unsloth's UD-Q4_K_M mix, 35.2 GB), with the 20.1 GB of experts in the card's memory (it fits a 24 GB card). 4 questions, 150 tokens written per question, one run each:
+
+| Card | Writing, tokens per second |
+|---|---|
+| A quarter of an RTX PRO 6000 Blackwell (a 24 GB slice), EPYC 9554, about 7 cores | 28.32 |
+| RTX 5090 (32 GB), Ryzen 9 9950X | **51.39** (19.5 ms per token) |
+
+- **Same bits as the processor.** The four fingerprints of the bench (`qk bench gates/empreintes/banc.txt`) are those of the processor path under Linux, on both cards. With `QK_CARD_CHECK=1` every whole computation done on the card is redone on the processor of the same machine and compared: 40,000 computations, 0 different, on both cards. `qk card` compares the products one by one (731,640 values, 0 different), and `qk card exp` checks the card's exponential against the processor's on all 4,294,967,296 32-bit numbers (0 different, 23 s).
+- What stays on the card from one step to the next: stream mixing, linear attention (its memories live on the card) and the experts half of a layer (rounding, shared expert, picked experts, weighted sum). Still on the processor: the router that picks the experts, sparse attention, sampling, and the reading of a prompt. The steps of the evening, on the quarter card: 22.45 tokens per second with only the products on the card, 25.50 with linear attention whole on it, 28.32 with the experts half.
+- Through the API, from another machine over the internet, with a key: 52.7 tokens per second on a short question. With a 25 KB document in the conversation (about 6,000 tokens, estimated): 72 s before the first token, then 38 tokens per second.
+- **Limits of this path.** Reading a prompt is slow (about 90 tokens per second): it is the next thing to move to the card. Measured under Linux only, on rented machines: the Windows side of the card path is written but has never run (the development PC has a Radeon). Not tried with OpenCode, not measured at 600 tokens per question, one run per number. Only Qwen4 was tried on a card (dense Q8_0, experts in Q4_K, Q5_K, Q6_K and IQ4_XS).
+
 ## Limits
 
 Read these before you try it:
 
-- **Windows only.**
+- **Windows and Linux, x86-64.** Linux since version 0.8.2, for text: the microphone and the speakers are Windows only. Checked in WSL and on rented machines (`gates/l1_linux.sh`): kernels at 0 different, the tests, Ming's agreement with its official program, and Qwen4 "abliterated" (35.2 GB) on a rented machine with 8 GB of memory and 2 real cores: 3.07 tokens per second, peak 6.5 GB. The fingerprints under Linux are not those under Windows: the two systems do not compute the exponential to the same last bit, and each keeps its own. Under Windows, version 0.8.2 gives the same bits as 0.8.1: the battery (`gates/batterie.sh`: 30 tests, kernels at 0 different, the fingerprints of the three models, 8 identical answers under 8 settings) passes on it; the speed and task checks under the memory cap were not run again, the numbers above are those of 0.8.1.
 - **AVX-512 is not required for Qwen4.** The fastest kernels need AVX-512 with VNNI (AMD Zen 4 or later; on Intel, the processors that still have AVX-512). Without it the engine picks its **AVX2 kernel** on its own (it needs AVX2, FMA and F16C). Checked with an executable built without AVX-512: the same outputs, bit for bit, as the AVX-512 kernel, and on Qwen4's Q4_K_M file the same writing speed (10.89 tokens per second against 10.95, no memory cap, PC in use), because writing is limited by memory and the SSD, not by the width of the registers. Reading a prompt is slower (3,267 tokens in 102 s against 86 s). Two limits. The AVX2 kernel covers Q4_K, Q4_0, Q8_0, BF16 and F32: NemoChonk (MXFP4) and experts in Q5_K, Q6_K or IQ4_XS fall back on a simple computation, correct but slow. And it has only run on the test machine, forced with `--kernel avx2`: never on a processor that really lacks AVX-512.
 - **Three models**: Qwen4-35B-A3B (Q4_K_M), NemoChonk Nano 95B (MXFP4) and Ming-3.0-audio-tiny (converted by `qk convert`). It is not a general GGUF runner. For Qwen4, experts may also be in Q5_K, Q6_K or IQ4_XS, which is what the Unsloth quantization of the same model mixes (`gates/e5_formats.sh`); these three formats and MXFP4 have an AVX-512 kernel only, a processor without it falls back to the reference computation.
 - **Reading a prompt is slow**: 35 to 40 tokens per second for Qwen4, against 66 for llama.cpp, and 28 to 31 for NemoChonk. An agent's first message (thousands of tokens of instructions and tools) therefore waits: for Qwen4, 76 s with the OpenCode setting recommended below, more than 6 minutes without it. For Qwen4 the engine saves that read to disk, so it is paid once (see below).
@@ -93,14 +111,16 @@ Read these before you try it:
 
 ## Build
 
-You need Rust (tested with 1.98) on Windows.
+You need Rust (tested with 1.98) on Windows or Linux.
 
 ```
 cd engine
 cargo build --release
 ```
 
-The executable is `engine/target/release/qk.exe`.
+The executable is `engine/target/release/qk.exe` (`qk` under Linux). The card functions are already compiled in the repository; NVIDIA's `nvcc` is needed only to change `gpu.cu` (`nvcc -ptx -O3 -fmad=false -arch=sm_61 src/gpu.cu -o src/gpu.ptx`).
+
+To serve the API from a rented machine, give it a key: `QK_KEY=<a secret of at least 16 characters> qk --public serve <model.gguf> --port 8001`. Without `--public` the server listens on its own machine only; with it, every request must carry the key.
 
 The model is not in this repository. The files come from `ggml-org/Qwen4-35B-A3B-GGUF` on Hugging Face: the three `Qwen4-35B-A3B-Q4_K_M-0000x-of-00003.gguf` parts and, for the MTP module, `mtp-Qwen4-35B-A3B-Q4_0.gguf`. Give qk the first part; it finds the others. NemoChonk is one file, `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, published by ggml-org on Hugging Face.
 

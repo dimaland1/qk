@@ -182,7 +182,14 @@ struct Marker {
 impl Memory {
     /// Sets a marker here (it replaces the previous one).
     pub fn mark(&mut self) {
-        let layers = self.layers.iter().map(|c| ([c.conv.clone(), c.mem.clone(), c.ple.clone(), c.open.clone()], [c.k.len(), c.v.len(), c.blocks.len()])).collect();
+        let layers = self
+            .layers
+            .iter()
+            .map(|c| {
+                let (conv, mem) = c.linear();
+                ([conv, mem, c.ple.clone(), c.open.clone()], [c.k.len(), c.v.len(), c.blocks.len()])
+            })
+            .collect();
         self.point = Some(Box::new(Marker { tokens: self.tokens.len(), last: self.last.clone(), h: self.h.clone(), wait: self.wait.clone(), layers }));
     }
 
@@ -201,6 +208,7 @@ impl Memory {
         self.wait.clone_from(&p.wait);
         self.layers.truncate(p.layers.len());
         for (c, (copies, lens)) in self.layers.iter_mut().zip(&p.layers) {
+            c.card = 0;
             c.conv.clone_from(&copies[0]);
             c.mem.clone_from(&copies[1]);
             c.ple.clone_from(&copies[2]);
@@ -242,8 +250,11 @@ pub enum Note<'a> {
 }
 
 /// The memory of one layer. Depending on the kind of layer, only part of it is used.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct LayerState {
+    /// Not 0: the linear attention's memory (`conv`, `mem`) is on the graphics card under this
+    /// tag, and the two vectors below are out of date (`linear` gives the current values).
+    card: u64,
     /// Linear attention: the convolution inputs for the last 3 tokens, and the square
     /// memory of each head.
     conv: Vec<f32>,
@@ -289,10 +300,36 @@ struct Undo {
     kpool: usize,
 }
 
+impl Clone for LayerState {
+    /// The copy holds the current memory itself, fetched from the card if it is there.
+    fn clone(&self) -> LayerState {
+        let (conv, mem) = self.linear();
+        LayerState { card: 0, conv, mem, k: self.k.clone(), v: self.v.clone(), blocks: self.blocks.clone(), open: self.open.clone(), ple: self.ple.clone(), trial: self.trial, undo: self.undo.clone() }
+    }
+}
+
 impl LayerState {
+    /// The linear attention's memory as it is now: convolution inputs, square memories.
+    fn linear(&self) -> (Vec<f32>, Vec<f32>) {
+        if self.card == 0 {
+            return (self.conv.clone(), self.mem.clone());
+        }
+        let (conv, mem, d) = crate::gpu::linear_state(self.card).expect("the graphics card no longer holds this layer's memory");
+        (conv, repack(&mem, d, true))
+    }
+
+    /// Brings the linear attention's memory back from the card, if it is there.
+    fn settle(&mut self) {
+        if self.card != 0 {
+            (self.conv, self.mem) = self.linear();
+            self.card = 0;
+        }
+    }
+
     /// What is copied to return to a point: convolution, square memory, Engram, open
     /// block. Then what only grows: keys, values, block keys.
     pub fn parts(&self) -> ([&Vec<f32>; 4], [&Vec<f32>; 3]) {
+        assert!(self.card == 0, "a layer's memory is asked for while it is on the graphics card");
         ([&self.conv, &self.mem, &self.ple, &self.open], [&self.k, &self.v, &self.blocks])
     }
 
@@ -337,7 +374,10 @@ impl Model {
         if let Some(m) = self.mats.lock().unwrap().get(name) {
             return Ok(m.clone());
         }
-        let m = Arc::new(self.store.mat(name)?);
+        let mut m = self.store.mat(name)?;
+        // the shared expert's matrices are small, but the experts half stays whole on the card
+        m.to_card(if name.contains("_shexp") && crate::gpu::whole() { 0 } else { crate::gpu::smallest() });
+        let m = Arc::new(m);
         self.mats.lock().unwrap().insert(name.to_string(), m.clone());
         Ok(m)
     }
@@ -383,7 +423,7 @@ impl Model {
         if engram.multipliers.len() < engram.ngram || engram.head_offsets.len() < n_heads || engram.head_sizes.len() < n_heads {
             return Err(bad("inconsistent Engram table settings"));
         }
-        Ok(Model {
+        let m = Model {
             n_layer,
             mtp,
             n_embd: g.u64("qwen4exp.embedding_length")? as usize,
@@ -418,7 +458,10 @@ impl Model {
             gates: Mutex::default(),
             clock: Mutex::default(),
             sketch: std::sync::OnceLock::new(),
-        })
+        };
+        // With an NVIDIA card that can hold them, the experts of the trunk go to its memory.
+        crate::gpu::load_experts(&m.store, m.n_layer)?;
+        Ok(m)
     }
 
     /// Seconds spent since the start in: attention and stream mixing; the
@@ -473,6 +516,17 @@ impl Model {
         let name = |what: &str| format!("{prefix}_{what}.weight");
         let label = |what: &str| format!("{what}{tag}");
 
+        // One token while writing, on a machine with a card: the whole mixing stays on the card.
+        let mut on_card = None;
+        if tr.off && learn.is_none() && x.len() == n * hc && crate::gpu::whole() {
+            on_card = self.hc_mix_card(x, prefix);
+            if !crate::gpu::checking() {
+                if let Some(done) = on_card.take() {
+                    return Ok(done);
+                }
+            }
+        }
+
         // Each stream is normalized on its own, then weighted.
         // (token by token across all threads: each value goes through the same computation as in serial)
         let mut xn = x.to_vec();
@@ -517,7 +571,30 @@ impl Model {
             (0..n).map(|e| (0..hc).fold(0f32, |acc, s| acc + tok[s * n + e] * g[s * n + e]) * (1.0 / hc as f32)).collect()
         });
         tr.put_as(label(if tag.is_empty() { "result_norm" } else { "hc_mixed" }), &mut mixed);
+        if let Some((m, i)) = on_card {
+            crate::gpu::same("stream mixing", &m, &mixed);
+            crate::gpu::same("stream mixing, inject", &i, &inject);
+        }
         Ok((mixed, inject))
+    }
+
+    /// `hc_mix_at` for one token, whole on the card. None if the card cannot do it (a matrix
+    /// that is not there, an unexpected shape): the processor then does it.
+    fn hc_mix_card(&self, x: &[f32], prefix: &str) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (n, hc) = (self.n_embd, self.n_hc);
+        let name = |what: &str| format!("{prefix}_{what}.weight");
+        let with_inject = self.store.tensor(&name("down_inject")).is_ok();
+        let gamma_name = name("norm");
+        let (gamma, down, up) = (self.vec(&gamma_name).ok()?, self.mat(&name(if with_inject { "down_inject" } else { "down" })).ok()?, self.mat(&name("up")).ok()?);
+        let n_lo = down.rows() - if with_inject { hc } else { 0 };
+        match crate::gpu::mix(x, (&gamma_name, &gamma), down.dense()?, up.dense()?, n, hc, n_lo, self.eps) {
+            Ok((mixed, low)) => Some((mixed, low[n_lo..].iter().map(|&a| a * (1.0 / hc as f32)).collect())),
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| eprintln!("{e}: the stream mixing stays on the processor"));
+                None
+            }
+        }
     }
 
     /// Redistributes a block's output over the residual's streams (`build_hc_combine`):
@@ -539,6 +616,54 @@ impl Model {
     /// square memory that it corrects at each token (the "delta rule") and then queries.
     /// Input and output: [n_embd × tokens].
     pub fn attn_linear(&self, x: &[f32], il: usize, st: &mut LayerState, tr: &mut Trace) -> io::Result<Vec<f32>> {
+        // One token while writing, on a machine with a card: the whole layer stays on the card,
+        // its memory included.
+        if tr.off && !st.trial && x.len() == self.n_embd && crate::gpu::whole() {
+            let twin = crate::gpu::checking().then(|| st.clone());
+            if let Some(res) = self.attn_linear_card(x, il, st)? {
+                if let Some(mut twin) = twin {
+                    let want = self.attn_linear_cpu(x, il, &mut twin, tr)?;
+                    crate::gpu::same("linear attention", &res, &want);
+                    let (conv, mem) = st.linear();
+                    crate::gpu::same("linear attention, memory", &mem, &twin.mem);
+                    crate::gpu::same("linear attention, convolution inputs", &conv, &twin.conv);
+                }
+                return Ok(res);
+            }
+        }
+        st.settle();
+        self.attn_linear_cpu(x, il, st, tr)
+    }
+
+    /// `attn_linear` for one token, whole on the card. None if the card cannot take it.
+    fn attn_linear_card(&self, x: &[f32], il: usize, st: &mut LayerState) -> io::Result<Option<Vec<f32>>> {
+        let (d, hk, hv) = self.gdn;
+        let name = |what: &str| format!("blk.{il}.{what}");
+        let (qkv, out) = (self.mat(&name("attn_qkv_gate.weight"))?, self.mat(&name("ssm_out.weight"))?);
+        let (Some(qkv), Some(out)) = (qkv.dense(), out.dense()) else { return Ok(None) };
+        let (kernel_name, norm_name) = (name("ssm_conv1d.weight"), name("ssm_norm.weight"));
+        let (kernel, norm) = (self.vec(&kernel_name)?, self.vec(&norm_name)?);
+        // beta and the forgetting factor of each value head: 64 values, on the processor
+        let ba = self.mat(&name("ssm_beta_alpha.weight"))?.mul(x);
+        let (dt, a) = (self.vec(&name("ssm_dt.bias"))?, self.vec(&name("ssm_a"))?);
+        if ba.len() != 2 * hv || d % PACK != 0 {
+            return Ok(None);
+        }
+        let mut bg = vec![0f32; 2 * hv];
+        for h in 0..hv {
+            bg[h] = sigmoid(ba[h]);
+            bg[hv + h] = (softplus(ba[hv + h] + dt[h]) * a[h]).exp();
+        }
+        let job = crate::gpu::LinearIn { il, tag: st.card, x, bg: &bg, qkv, out, kernel: (&kernel_name, &kernel), norm: (&norm_name, &norm), dims: (d, hk, hv), eps: self.eps };
+        if !crate::gpu::linear_fits(&job) {
+            return Ok(None);
+        }
+        let (res, tag) = crate::gpu::linear(&job, || (st.conv.clone(), if st.mem.is_empty() { vec![0f32; hv * d * d] } else { repack(&st.mem, d, false) }))?;
+        st.card = tag;
+        Ok(Some(res))
+    }
+
+    fn attn_linear_cpu(&self, x: &[f32], il: usize, st: &mut LayerState, tr: &mut Trace) -> io::Result<Vec<f32>> {
         let (d, hk, hv) = self.gdn; // 128, 16, 32
         let (n_qk, n_v) = (d * hk, d * hv);
         let n_conv = 2 * n_qk + n_v;
@@ -943,6 +1068,10 @@ impl Model {
         let name = |what: &str| format!("blk.{il}.{what}.weight");
         let n_tok = x.len() / n;
 
+        // One token while writing, on a machine whose card holds the experts: the card starts
+        // on what does not depend on the router while the processor routes.
+        let begun = if tr.off && n_tok == 1 && crate::gpu::whole() && crate::gpu::has_experts(il) { self.ffn_begin(x, il)? } else { None };
+
         // The router: one score per expert, converted to probabilities.
         let mut clock = Instant::now();
         let mut probs = self.mat(&name("ffn_gate_inp"))?.mul(x);
@@ -991,6 +1120,19 @@ impl Model {
         wanted.dedup();
         tr.experts.push((il, picks.iter().map(|&e| e as u32).collect()));
         lap("experts: router and selection", &mut clock);
+        if tr.off && crate::gpu::has_experts(il) {
+            drop(cache);
+            if let Some(begun) = begun {
+                if let Some(out) = self.ffn_finish(begun, x, il, &picks, &weights)? {
+                    lap("experts: whole on the card", &mut clock);
+                    if crate::gpu::checking() {
+                        crate::gpu::same("experts", &out, &self.ffn_card(x, il, &picks, &weights, tr)?);
+                    }
+                    return Ok(out);
+                }
+            }
+            return self.ffn_card(x, il, &picks, &weights, tr);
+        }
         let (misses, awaited) = cache.claim(&wanted, key(0)..key(n_exp))?;
         lap("experts: cache slots", &mut clock);
         // Each token's activations, rounded once for all of its experts.
@@ -1223,6 +1365,83 @@ impl Model {
         Ok(out)
     }
 
+    /// The experts of layer `il` computed on the graphics card (`gpu::load_experts`), for the picks
+    /// and the weights the router gave: the same products as in `ffn`, hence the same bits, in
+    /// two round trips (the two input projections of every pick, then their output projection).
+    /// The three matrices of the shared expert of layer `il`.
+    fn shexp(&self, il: usize) -> io::Result<[Arc<Mat>; 3]> {
+        let name = |what: &str| format!("blk.{il}.{what}.weight");
+        Ok([self.mat(&name("ffn_gate_shexp"))?, self.mat(&name("ffn_up_shexp"))?, self.mat(&name("ffn_down_shexp"))?])
+    }
+
+    /// Starts the experts half of one token on the card (`gpu::experts_begin`). None: the card
+    /// cannot take this layer whole.
+    fn ffn_begin(&self, x: &[f32], il: usize) -> io::Result<Option<u64>> {
+        let [g, u, d] = self.shexp(il)?;
+        let (Some(g), Some(u), Some(d)) = (g.dense(), u.dense(), d.dense()) else { return Ok(None) };
+        crate::gpu::experts_begin(il, x, [g, u, d], self.n_expert_used)
+    }
+
+    /// Ends what `ffn_begin` started, now that the router has picked.
+    fn ffn_finish(&self, begun: u64, x: &[f32], il: usize, picks: &[usize], weights: &[f32]) -> io::Result<Option<Vec<f32>>> {
+        let [g, u, d] = self.shexp(il)?;
+        let (Some(g), Some(u), Some(d)) = (g.dense(), u.dense(), d.dense()) else { return Ok(None) };
+        let dose = sigmoid(self.mat(&format!("blk.{il}.ffn_gate_inp_shexp.weight"))?.mul(x)[0]);
+        crate::gpu::experts_finish(begun, il, x.len(), [g, u, d], picks, weights, dose)
+    }
+
+    fn ffn_card(&self, x: &[f32], il: usize, picks: &[usize], weights: &[f32], tr: &mut Trace) -> io::Result<Vec<f32>> {
+        let (n, used) = (self.n_embd, self.n_expert_used);
+        let n_tok = x.len() / n;
+        let mut clock = Instant::now();
+        let acts = if n_tok == 1 { vec![Q8K::of(x)] } else { par_map(n_tok, |t| Q8K::of(&x[t * n..(t + 1) * n])) };
+        lap("experts: rounding the activations", &mut clock);
+        let (gate, up) = crate::gpu::expert_in(il, picks, used, &acts)?;
+        lap("experts: input on the card", &mut clock);
+        let n_ff = gate.len() / picks.len();
+        let backs = par_map(picks.len(), |i| {
+            let (g, u) = (&gate[i * n_ff..(i + 1) * n_ff], &up[i * n_ff..(i + 1) * n_ff]);
+            let act: Vec<f32> = g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect();
+            Q8K::of(&act)
+        });
+        lap("experts: combination", &mut clock);
+        let mut down = crate::gpu::expert_out(il, picks, &backs)?;
+        lap("experts: output on the card", &mut clock);
+        each_chunk(&mut down, n, |i, d| d.iter_mut().for_each(|v| *v *= weights[i]));
+        let mut out = vec![0f32; x.len()];
+        each_chunk(&mut out, n, |t, o| {
+            for e in down[t * n * used..(t + 1) * n * used].chunks_exact(n) {
+                o.iter_mut().zip(e).for_each(|(o, &v)| *o += v);
+            }
+        });
+        lap("experts: weighted sum", &mut clock);
+        let shared = self.shared_expert(x, il, tr)?;
+        out.iter_mut().zip(&shared).for_each(|(o, &s)| *o += s);
+        lap("experts: shared expert", &mut clock);
+        Ok(out)
+    }
+
+    /// The shared expert of layer `il`, scaled by its gate (one value per token): as in `ffn`.
+    fn shared_expert(&self, x: &[f32], il: usize, tr: &mut Trace) -> io::Result<Vec<f32>> {
+        let n = self.n_embd;
+        let name = |what: &str| format!("blk.{il}.{what}.weight");
+        let mut sg = self.mat(&name("ffn_gate_shexp"))?.mul(x);
+        tr.put("ffn_gate", il, &mut sg);
+        let mut su = self.mat(&name("ffn_up_shexp"))?.mul(x);
+        tr.put("ffn_up", il, &mut su);
+        let mut sa: Vec<f32> = sg.iter().zip(&su).map(|(&g, &u)| silu(g) * u).collect();
+        tr.put("ffn_swiglu", il, &mut sa);
+        let mut shared = self.mat(&name("ffn_down_shexp"))?.mul(&sa);
+        tr.put("ffn_shexp", il, &mut shared);
+        let mut dose = self.mat(&name("ffn_gate_inp_shexp"))?.mul(x);
+        tr.put("shared_expert_gate", il, &mut dose);
+        dose.iter_mut().for_each(|g| *g = sigmoid(*g));
+        tr.put("shared_expert_gate_sigmoid", il, &mut dose);
+        shared.chunks_exact_mut(n).zip(&dose).for_each(|(s, &g)| s.iter_mut().for_each(|v| *v *= g));
+        tr.put("ffn_shexp_gated", il, &mut shared);
+        Ok(shared)
+    }
+
     /// The "experts" half of a layer: stream mixing, experts, redistribution.
     pub fn layer_ffn(&self, res: &mut [f32], il: usize, tr: &mut Trace) -> io::Result<()> {
         let guess = if tr.off { timed(|| "experts: guess of the next layer".into(), || self.guess_next(res, il + 1))? } else { Vec::new() };
@@ -1328,7 +1547,7 @@ impl Model {
 
     /// Number of experts guessed per token for the next layer (`--lookahead`); 0: no reading ahead.
     fn lookahead(&self) -> usize {
-        if self.whole { 0 } else { LOOKAHEAD.load(std::sync::atomic::Ordering::Relaxed) }
+        if self.whole || crate::gpu::has_experts(0) { 0 } else { LOOKAHEAD.load(std::sync::atomic::Ordering::Relaxed) }
     }
 
     /// The threads that read ahead, if the option is on.

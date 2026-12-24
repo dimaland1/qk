@@ -19,7 +19,6 @@ use crate::weights::decode;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -117,7 +116,7 @@ fn to_q4_0(x: &[f32]) -> Vec<u8> {
 
 fn read_at(f: &File, mut at: u64, mut buf: &mut [u8]) -> io::Result<()> {
     while !buf.is_empty() {
-        let n = f.seek_read(buf, at)?;
+        let n = crate::sys::read_at(f, buf, at)?;
         if n == 0 {
             return Err(bad("unexpected end of a source shard"));
         }
@@ -129,7 +128,7 @@ fn read_at(f: &File, mut at: u64, mut buf: &mut [u8]) -> io::Result<()> {
 
 fn write_at(f: &File, mut at: u64, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
-        let n = f.seek_write(buf, at)?;
+        let n = crate::sys::write_at(f, buf, at)?;
         at += n as u64;
         buf = &buf[n..];
     }

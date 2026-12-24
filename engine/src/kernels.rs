@@ -481,6 +481,95 @@ unsafe fn q4k_avx512(raw: &[u8], xq: &[i8], xs: &[i16], xd: &[f32], out: &mut [f
     }
 }
 
+/// Q4_K, 8 rows at a time: the `q4k_avx512` computation, with the 8 running sums of 8 rows
+/// side by side in one register. The integer sums are exact whatever the order they are
+/// added in; each row then goes through the same floating-point operations, block after
+/// block, as when it is computed alone: the same bits. The rows left over (fewer than 8)
+/// go through `q4k_avx512`.
+///
+/// Measured, not used by the engine (`qk kernels` prints the figures). On a matrix that stays in
+/// the processor's caches it is about 40 % faster than one row at a time. On weights out of the
+/// caches, which is how the engine meets an expert, it is slower: it reads 8 rows in step, 8
+/// places in memory at once, where one row at a time reads straight through. And with 6
+/// threads either kernel is held by what the memory can deliver, about 60 GB per second. In a
+/// real generation: 9.6 tokens/s either way on the working Qwen4, same fingerprints.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+unsafe fn q4k8_avx512(raw: &[u8], xq: &[i8], xs: &[i16], xd: &[f32], out: &mut [f32]) {
+    let nb = xd.len();
+    assert!(raw.len() >= out.len() * nb * Q4K_BLOCK && xq.len() >= nb * 256 && xs.len() >= nb * 8);
+    let whole = out.len() / 8 * 8;
+    // SAFETY: the sizes are checked by the assertion above.
+    unsafe {
+        let low4 = _mm512_set1_epi8(0x0F);
+        let mut idx = [[0i16; 32]; 4];
+        for (i, (a, b)) in [(0, 2), (1, 3), (4, 6), (5, 7)].into_iter().enumerate() {
+            idx[i][..16].fill(a);
+            idx[i][16..].fill(b);
+        }
+        let picks: [__m512i; 4] = std::array::from_fn(|i| _mm512_loadu_si512(idx[i].as_ptr() as *const _));
+        // the first of each group of 4 sums, brought to the front
+        let fronts = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        for (g, o) in out[..whole].chunks_exact_mut(8).enumerate() {
+            let mut sums = _mm512_setzero_pd();
+            for k in 0..nb {
+                let x = xq.as_ptr().add(k * 256);
+                let (mut heads, mut mins) = ([0u32; 8], [0u64; 8]);
+                let mut folded = [_mm256_setzero_si256(); 8];
+                for i in 0..8 {
+                    let b = raw.as_ptr().add(((g * 8 + i) * nb + k) * Q4K_BLOCK);
+                    let head = std::slice::from_raw_parts(b, 16);
+                    heads[i] = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+                    let (sc, mn) = q4k_scales(&head[4..]);
+                    mins[i] = mn;
+                    let sc = _mm512_castsi128_si512(_mm_cvtepu8_epi16(_mm_cvtsi64_si128(sc as i64)));
+                    let mut acc = _mm512_setzero_si512();
+                    for half in 0..2 {
+                        let bytes = _mm512_loadu_si512(b.add(16 + half * 64) as *const _);
+                        let lows = _mm512_and_si512(bytes, low4);
+                        let highs = _mm512_and_si512(_mm512_srli_epi16::<4>(bytes), low4);
+                        let x_low = _mm512_loadu_si512(x.add(half * 128) as *const _);
+                        let x_high = _mm512_loadu_si512(x.add(half * 128 + 64) as *const _);
+                        let m_low = _mm512_permutexvar_epi16(picks[half * 2], sc);
+                        let m_high = _mm512_permutexvar_epi16(picks[half * 2 + 1], sc);
+                        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_maddubs_epi16(lows, x_low), m_low));
+                        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_maddubs_epi16(highs, x_high), m_high));
+                    }
+                    folded[i] = _mm256_add_epi32(_mm512_castsi512_si256(acc), _mm512_extracti64x4_epi64::<1>(acc));
+                }
+                // 8 sums of 8 integers become the 8 `dots`, one per row, in row order
+                let mut four = [_mm_setzero_si128(); 2];
+                for (h, f) in four.iter_mut().zip(folded.chunks_exact(4)) {
+                    let pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(f[0], f[1]), _mm256_hadd_epi32(f[2], f[3]));
+                    *h = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256::<1>(pairs));
+                }
+                let dots = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(four[0]), four[1]);
+                // the 8 `offs`: the 8 sums of the vector against the 8 offsets of each row
+                let sums8 = _mm512_broadcast_i32x4(_mm_loadu_si128(xs.as_ptr().add(k * 8) as *const _));
+                let mn = _mm512_loadu_si512(mins.as_ptr() as *const _);
+                for (h, part) in four.iter_mut().zip([_mm512_castsi512_si256(mn), _mm512_extracti64x4_epi64::<1>(mn)]) {
+                    let off = _mm512_madd_epi16(sums8, _mm512_cvtepu8_epi16(part));
+                    let off = _mm512_add_epi32(off, _mm512_shuffle_epi32::<0b01_00_11_10>(off));
+                    let off = _mm512_add_epi32(off, _mm512_shuffle_epi32::<0b10_11_00_01>(off));
+                    *h = _mm512_castsi512_si128(_mm512_permutexvar_epi32(fronts, off));
+                }
+                let offs = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(four[0]), four[1]);
+                // the two scales of each row, then the same operations as the row alone
+                let both = _mm256_loadu_si256(heads.as_ptr() as *const _);
+                let d = _mm256_cvtph_ps(_mm256_cvtepi32_epi16(both));
+                let dmin = _mm256_cvtph_ps(_mm256_cvtepi32_epi16(_mm256_srli_epi32::<16>(both)));
+                let v = _mm256_set1_ps(*xd.get_unchecked(k));
+                let kept = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_mul_ps(d, v)), _mm512_cvtepi32_pd(dots));
+                let shifted = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_mul_ps(dmin, v)), _mm512_cvtepi32_pd(offs));
+                sums = _mm512_add_pd(sums, _mm512_sub_pd(kept, shifted));
+            }
+            _mm256_storeu_ps(o.as_mut_ptr(), _mm512_cvtpd_ps(sums));
+        }
+        if whole < out.len() {
+            q4k_avx512(&raw[whole * nb * Q4K_BLOCK..], xq, xs, xd, &mut out[whole..]);
+        }
+    }
+}
+
 /// Q4_0: the computation of `MatMul::q40`, one group of 256 weights at a time. Each block of 32
 /// weights gives an exact integer product; the 8 scales of the group are converted together.
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,f16c")]
@@ -1630,6 +1719,75 @@ pub fn kernel() -> &'static dyn MatMul {
     }
 }
 
+/// Q4_K three ways on the same weights and the same vector: the simple kernel, the AVX-512
+/// kernel one row at a time, the AVX-512 kernel 8 rows at a time. Row counts on both sides of
+/// a multiple of 8, weights and activations at their bounds one time in two. Returns how many
+/// results were compared with the simple kernel and how many differ. The `Avx512` is the proof
+/// that the processor has the instructions.
+fn q4k_three_ways(_seen: &Avx512, next: &mut dyn FnMut() -> u64) -> (u64, u64) {
+    let half = |r: u64| (r as u16 & 0x8000) | ((r >> 16) as u16 % 0x7C00);
+    let (mut tried, mut wrong) = (0u64, 0u64);
+    for rows in [1usize, 7, 8, 9, 16, 37] {
+        for nb in [1usize, 3, 8] {
+            for edge in [false, true] {
+                let mut raw: Vec<u8> = (0..rows * nb * Q4K_BLOCK).map(|_| if edge { 0xFF } else { next() as u8 }).collect();
+                for b in raw.chunks_exact_mut(Q4K_BLOCK) {
+                    let (d, dmin) = (half(next()), half(next()));
+                    b[..4].copy_from_slice(&[d as u8, (d >> 8) as u8, dmin as u8, (dmin >> 8) as u8]);
+                }
+                let xq: Vec<i8> = (0..nb * 256).map(|_| if edge { [127i8, -128][next() as usize % 2] } else { next() as i8 }).collect();
+                let xs: Vec<i16> = (0..nb * 8).map(|_| if edge { 4064 } else { (next() % 8129) as i16 - 4064 }).collect();
+                let xd: Vec<f32> = (0..nb).map(|_| f16(half(next()))).collect();
+                let (mut a, mut b, mut c) = (vec![0f32; rows], vec![1f32; rows], vec![2f32; rows]);
+                Simple.q4k(&raw, &xq, &xs, &xd, &mut a);
+                // SAFETY: an `Avx512` exists only if `detect` saw the instructions.
+                unsafe {
+                    q4k_avx512(&raw, &xq, &xs, &xd, &mut b);
+                    q4k8_avx512(&raw, &xq, &xs, &xd, &mut c);
+                }
+                tried += 2 * rows as u64;
+                wrong += a.iter().zip(&b).chain(a.iter().zip(&c)).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as u64;
+            }
+        }
+    }
+    (tried, wrong)
+}
+
+/// Q4_K on weights that are not in the processor's caches, as the engine meets an expert:
+/// `raw` holds many matrices of 512 rows (far more than the caches hold), each visited once, in
+/// a scattered order, the threads sharing them out. Returns the seconds spent one row at a
+/// time, then 8 rows at a time, the two taking turns.
+fn q4k_cold(_seen: &Avx512, raw: &[u8], xq: &[i8], xs: &[i16], xd: &[f32], threads: usize) -> [f64; 2] {
+    let per = 512 * xd.len() * Q4K_BLOCK;
+    let count = raw.len() / per;
+    let mut secs = [0f64; 2];
+    for turn in 0..6 {
+        let eight = turn % 2 == 1;
+        let start = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    let mut out = vec![0f32; 512];
+                    for i in (0..count).filter(|i| i % threads == t) {
+                        let one = &raw[(i * 97 % count) * per..][..per];
+                        // SAFETY: an `Avx512` exists only if `detect` saw the instructions.
+                        unsafe {
+                            if eight {
+                                q4k8_avx512(one, xq, xs, xd, &mut out)
+                            } else {
+                                q4k_avx512(one, xq, xs, xd, &mut out)
+                            }
+                        }
+                        std::hint::black_box(&out);
+                    }
+                });
+            }
+        });
+        secs[eight as usize] += start.elapsed().as_secs_f64();
+    }
+    secs
+}
+
 /// `qk kernels`: has the simple kernel and each fast kernel this processor can run compute the
 /// same products, on weights and activations drawn at random. The results must be bit-for-bit
 /// identical. Also reports the speed of each on a single thread.
@@ -1778,6 +1936,49 @@ pub fn check() -> std::io::Result<()> {
         let others: String = fast.iter().enumerate().map(|(j, k)| format!(", {} {:6.2}", k.name(), rate(speed[i][1 + j]))).collect();
         println!("  {name:11} simple {:6.2} billion weights per second{others}", rate(speed[i][0]));
     }
+    // Q4_K 8 rows at a time: the same bits three ways, then its speed against the kernel one
+    // row at a time, on a matrix the size of an expert's (it does not fit the small caches)
+    if let Some(seen) = &wide {
+        let (more, bad) = q4k_three_ways(seen, &mut next);
+        tried += more;
+        wrong += bad;
+        let (rows, nb) = (4096usize, 8usize);
+        let mut raw: Vec<u8> = (0..rows * nb * Q4K_BLOCK).map(|_| next() as u8).collect();
+        for b in raw.chunks_exact_mut(Q4K_BLOCK) {
+            let (d, dmin) = (half(next()), half(next()));
+            b[..4].copy_from_slice(&[d as u8, (d >> 8) as u8, dmin as u8, (dmin >> 8) as u8]);
+        }
+        let xq: Vec<i8> = (0..nb * 256).map(|_| next() as i8).collect();
+        let xs: Vec<i16> = (0..nb * 8).map(|_| (next() % 8129) as i16 - 4064).collect();
+        let xd: Vec<f32> = (0..nb).map(|_| f16(half(next()))).collect();
+        let (mut one, mut eight) = (vec![0f32; rows], vec![1f32; rows]);
+        let mut secs = [0f64; 2];
+        for _ in 0..12 {
+            // SAFETY: an `Avx512` exists only if `detect` saw the instructions.
+            let start = std::time::Instant::now();
+            unsafe { q4k_avx512(&raw, &xq, &xs, &xd, &mut one) };
+            secs[0] += start.elapsed().as_secs_f64();
+            let start = std::time::Instant::now();
+            unsafe { q4k8_avx512(&raw, &xq, &xs, &xd, &mut eight) };
+            secs[1] += start.elapsed().as_secs_f64();
+        }
+        tried += rows as u64;
+        wrong += one.iter().zip(&eight).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as u64;
+        let rate = |secs: f64| (12 * rows * nb * 256) as f64 / secs / 1e9;
+        println!("  Q4_K, {rows} rows of {}: one row at a time {:6.2}, 8 rows at a time {:6.2} billion weights per second", nb * 256, rate(secs[0]), rate(secs[1]));
+        // the same on weights out of the caches: 256 matrices of 512 rows of 2048, 151 MB
+        let mut cold = vec![0u8; 256 * 512 * nb * Q4K_BLOCK];
+        cold.chunks_exact_mut(8).for_each(|c| c.copy_from_slice(&next().to_le_bytes()));
+        for b in cold.chunks_exact_mut(Q4K_BLOCK) {
+            let (d, dmin) = (half(next()), half(next()));
+            b[..4].copy_from_slice(&[d as u8, (d >> 8) as u8, dmin as u8, (dmin >> 8) as u8]);
+        }
+        for threads in [1usize, 6, 12] {
+            let secs = q4k_cold(seen, &cold, &xq, &xs, &xd, threads);
+            let rate = |secs: f64| (3 * cold.len() / Q4K_BLOCK * 256) as f64 / secs / 1e9;
+            println!("  Q4_K, weights out of the caches, {threads:2} thread(s): one row at a time {:6.2}, 8 rows at a time {:6.2} billion weights per second", rate(secs[0]), rate(secs[1]));
+        }
+    }
     // the count of opposite signs (shortened notes of the vocabulary): integers, compared separately
     if can_count() {
         for round in 0..200 {
@@ -1807,6 +2008,25 @@ mod tests {
     #[test]
     fn fast_kernels_agree_with_the_simple_one() {
         check().unwrap();
+    }
+
+    /// Q4_K gives the same bits three ways: the simple kernel, the AVX-512 kernel one row at a
+    /// time and the AVX-512 kernel 8 rows at a time, on several seeds.
+    #[test]
+    fn q4k_scalar_current_and_eight_rows_give_the_same_bits() {
+        let Some(fast) = Avx512::detect() else { return };
+        for start in [0x9E37_79B9_7F4A_7C15u64, 0x0123_4567_89AB_CDEF, 0xDEAD_BEEF_CAFE_F00D, 1] {
+            let mut seed = start;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let (tried, wrong) = q4k_three_ways(&fast, &mut next);
+            assert_eq!(tried, 2 * 6 * (1 + 7 + 8 + 9 + 16 + 37));
+            assert_eq!(wrong, 0);
+        }
     }
 
     /// The single-precision product gives the same bits with the simple kernel and with the

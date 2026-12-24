@@ -11,3 +11,6 @@ SOURCE="Hugging Face, inclusionAI/Ming-3.0-audio-tiny (17,8 Go), converti par : 
 OPTIONS=""
 ACCORD=gates/empreintes/ming_officiel.bin
 ACCORD_ATTENDU=("3740 positions; top token identical to the official program: 3429 (91.68 %)" "perplexity on the true next token: qk 5.7640, official 5.6803 (gap +1.47 %)")
+# Sous Linux (gates/l1_linux.sh, 24 décembre 2026) : les fonctions mathématiques du système n'ont
+# pas les mêmes derniers bits que sous Windows, l'accord bouge de 7 positions sur 3 740.
+LINUX_ACCORD_ATTENDU=("3740 positions; top token identical to the official program: 3422 (91.50 %)" "perplexity on the true next token: qk 5.7480, official 5.6803 (gap +1.19 %)")
